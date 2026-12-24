@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.3.1 — 2026-12-24
+
+- 修复安装版客户端实况照片（及正文视频）播放失败的问题：为页面添加 `no-referrer` 策略，避免安装版从 `tauri.localhost` 请求小黑盒视频 CDN 时因携带 `Referer` 被返回 403。
+
+本版本同时发布到 [GitHub Releases](https://github.com/GUAPIXIA/xiaoheihehe/releases/tag/v0.3.1) 和[服务器下载页](https://cjbtj.xyz/xiaoheihehe/)。旧版本用户可在“设置 → 关于 → 检查更新”获取安装包，退出程序后覆盖安装。
+
 ## 0.3.0 — 2026-12-24
 
 - 新增实况照片（Live Photo）兼容：支持解析并播放小黑盒实况照片的 `.mp4` 与 `.mov` 实况视频；首页列表、盒友主页与评论缩略图显示「实况」角标，帖子详情页与图片查看器支持播放/停止与静音切换（大图查看器支持 `Space` 快捷播放）。
