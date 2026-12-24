@@ -30,8 +30,12 @@ export async function api<T>(type: string, payload?: unknown, signal?: AbortSign
 export function errorOf(error: unknown): ApiError {
   return error && typeof error === 'object' && 'message' in error ? error as ApiError : { code: 'unknown', message: '请求失败，请重试' };
 }
+export type ResizeEdge = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 export async function windowAction(action: string, zoom?: number, showSidebar?: boolean, windowHeight?: number, windowWidth?: number) {
   if (desktop) return invoke('window_action', { action, zoom, showSidebar, windowHeight, windowWidth });
+}
+export async function resizeWindow(direction: ResizeEdge) {
+  if (desktop) return invoke('window_action', { action: 'resize', direction });
 }
 export async function setWindowAlwaysOnTop(alwaysOnTop: boolean) {
   if (desktop) await invoke('window_action', { action: 'alwaysOnTop', alwaysOnTop });

@@ -37,10 +37,11 @@ async (page) => {
       await page.getByRole('button', {name: '跳到评论区', exact:true}).click();
       const scroll = await page.locator('.content-scroll').evaluate(root => {
         const scale = root.getBoundingClientRect().height / root.offsetHeight;
-        const toolbar = document.querySelector('.detail-toolbar').getBoundingClientRect();
-        const back = document.querySelector('.back-button').getBoundingClientRect();
-        if (Math.abs(toolbar.top - root.getBoundingClientRect().top) > 2 || back.top < toolbar.top || back.bottom > toolbar.bottom) throw new Error('Back button is not pinned inside the scroll viewport');
-        return {top:root.scrollTop, delta:document.querySelector('.comments-heading').getBoundingClientRect().top - toolbar.bottom - 8 * scale, bottom:root.scrollHeight - root.clientHeight - root.scrollTop};
+        if (document.querySelector('.detail-toolbar')) throw new Error('Removed detail toolbar still rendered');
+        const titlebar = document.querySelector('.titlebar').getBoundingClientRect();
+        const back = document.querySelector('.page-back').getBoundingClientRect();
+        if (back.top < titlebar.top || back.bottom > titlebar.bottom) throw new Error('Back button is not inside the titlebar');
+        return {top:root.scrollTop, delta:document.querySelector('.comments-heading').getBoundingClientRect().top - root.getBoundingClientRect().top - 8 * scale, bottom:root.scrollHeight - root.clientHeight - root.scrollTop};
       });
       if (scroll.top <= 0 || (Math.abs(scroll.delta) > 2 && scroll.bottom > 2)) throw new Error(`Comment jump failed at ${zoom}%: ${JSON.stringify(scroll)}`);
       const nav = await page.locator('.detail-navigation').boundingBox();

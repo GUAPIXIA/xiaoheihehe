@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ArrowUpToLine, Bookmark, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp, Home, Maximize2, MessageCircle, Minus, Moon, MoreHorizontal, PanelTop, PencilLine, Pin, PinOff, RefreshCw, Search, Settings, SlidersHorizontal, Smile, Sun, TextSearch, ThumbsUp, User, X } from 'lucide-react';
 import { type Community, type Comment, type Post } from './data';
-import { api, desktop, errorOf, getCommunities, openOfficial, setWindowAlwaysOnTop, windowAction, type Account, type ApiError, type Bootstrap, type Detail } from './api';
+import { api, desktop, errorOf, getCommunities, openOfficial, resizeWindow, setWindowAlwaysOnTop, windowAction, type Account, type ApiError, type Bootstrap, type Detail, type ResizeEdge } from './api';
 import { useSaved, useFeed } from './useBackend';
 import { Avatar, Badges, CommunityIcon, ErrorNotice, LoginPanel, postTime } from './Online';
 import { fillHomeCommunities, mergeCommunities } from './community';
@@ -14,13 +14,14 @@ import { BlockedCommunitiesEditor } from './BlockedCommunitiesEditor';
 import { BlockedKeywordsEditor } from './BlockedKeywordsEditor';
 import { defaultPreferences, defaultCommunityFilter, defaultBlockedKeywords, defaultHomeCommunities, type Preferences, type Filter } from './settingsDefaults';
 import { AboutPanel } from './AboutPanel';
-import { ImageGallery } from './ImageGallery';
+import { DetailBodyImage, ImageGallery } from './ImageGallery';
 import { FadeImage } from './FadeImage';
+import { hasLivePhoto, isLivePhotoHint, LiveBadge, liveUrlOf } from './livePhoto';
 import { FeedSkeleton, CommentsSkeleton } from './Skeletons';
 import { hasViewTransition, motionAllowed, pinTransitionName, settleImage, transitionRunning, useDelayedFlag, usePresence, viewTransition } from './motion';
 
 type Page = '首页' | '我的收藏' | '浏览记录';
-type ViewerImage = { images: string[]; index: number; title: string; heading: string; postId?: number; source: 'post' | 'comment' };
+type ViewerImage = { images: string[]; livePhotos?: Record<string, string>; liveLoading?: boolean; index: number; title: string; heading: string; postId?: number; source: 'post' | 'comment' };
 
 function Modal({ title, subtitle, children, onClose, wide = false, className = '', closing = false, variant = 'default', morphing = false }: { title: string; subtitle?: string; children: ReactNode; onClose: () => void; wide?: boolean; className?: string; closing?: boolean; variant?: 'default' | 'image'; morphing?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -47,8 +48,10 @@ function Modal({ title, subtitle, children, onClose, wide = false, className = '
   </div>;
 }
 
+const RESIZE_EDGES: ResizeEdge[] = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'];
+
 export default function App() {
-  const [prefs, setPrefs, storageError] = useSaved<Preferences>('heybox.preferences', defaultPreferences);
+  const [prefs, setPrefs, storageError, prefsHydrated] = useSaved<Preferences>('heybox.preferences', defaultPreferences);
   const showSidebar = prefs.showSidebar === true;
   const keybindings = useMemo(() => resolveKeybindings(prefs.keybindings), [prefs.keybindings]);
   const motion = motionAllowed(prefs.animations);
@@ -63,10 +66,14 @@ export default function App() {
   const pendingHeight = useRef<number | undefined>(undefined);
   const zoomTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pendingZoom = useRef<number | undefined>(undefined);
+  const dragResizeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const skipNextWindowScale = useRef(false);
+  const pendingScaleOnRestore = useRef(false);
+  const programmaticResizeUntil = useRef(0);
   useEffect(() => { setZoomDraft(prefs.zoom); }, [prefs.zoom]);
   useEffect(() => { setHeightDraft(windowHeight); }, [windowHeight]);
   useEffect(() => { setWidthDraft(windowWidth); }, [windowWidth]);
-  useEffect(() => () => { clearTimeout(zoomTimer.current); clearTimeout(heightTimer.current); clearTimeout(widthTimer.current); }, []);
+  useEffect(() => () => { clearTimeout(zoomTimer.current); clearTimeout(heightTimer.current); clearTimeout(widthTimer.current); clearTimeout(dragResizeTimer.current); }, []);
   const [savedFilter, setFilter, filterStorageError, filterHydrated] = useSaved<Filter>('heybox.community-filter', defaultCommunityFilter);
   const filter = useMemo<Filter>(() => ({ mode: 'exclude', included: [], excluded: savedFilter.mode === 'exclude' ? savedFilter.excluded : [], unknown: true }), [savedFilter]);
   useEffect(() => {
@@ -110,6 +117,8 @@ export default function App() {
   const [selected, setSelected] = useState<Post | null>(null);
   const [image, setImage] = useState<ViewerImage | null>(null);
   const imageSource = useRef<HTMLElement | null>(null);
+  const viewerDetailController = useRef<AbortController | null>(null);
+  useEffect(() => () => { viewerDetailController.current?.abort(); }, []);
   const lastImage = useRef<ViewerImage | null>(null);
   if (image) lastImage.current = image;
   const [imageMorphing, setImageMorphing] = useState(false);
@@ -139,6 +148,8 @@ export default function App() {
     });
   };
   const closeImage = () => {
+    viewerDetailController.current?.abort();
+    viewerDetailController.current = null;
     if (!imageMorph || transitionRunning()) { setImageMorphing(false); setImage(null); return; }
     const source = imageSource.current;
     let cleanup = () => {};
@@ -157,12 +168,30 @@ export default function App() {
     });
   };
   const openImage = (post: Post, index: number, source: HTMLElement | null = null) => {
-    showImage({ images: [...post.images], index, title: post.title, heading: '查看图片', postId: post.id, source: 'post' }, source);
+    viewerDetailController.current?.abort();
+    viewerDetailController.current = null;
+    const needsLiveDetail = post.images.some(src => isLivePhotoHint(src) && !liveUrlOf(src, post.livePhotos));
+    showImage({ images: [...post.images], livePhotos: post.livePhotos, liveLoading: needsLiveDetail, index, title: post.title, heading: '查看图片', postId: post.id, source: 'post' }, source);
+    if (needsLiveDetail && selected?.id !== post.id) {
+      const controller = new AbortController();
+      viewerDetailController.current = controller;
+      void api<Detail>('detail', { id: post.id, page: 1 }, controller.signal).then(result => {
+        if (controller.signal.aborted || viewerDetailController.current !== controller) return;
+        if (result.post) updatePost({ ...result.post, isCy: result.isCy || result.post.isCy });
+        setImage(previous => previous?.source === 'post' && previous.postId === post.id ? { ...previous, livePhotos: { ...previous.livePhotos, ...result.post?.livePhotos }, liveLoading: false } : previous);
+      }).catch(() => {
+        if (!controller.signal.aborted) setImage(previous => previous?.source === 'post' && previous.postId === post.id ? { ...previous, liveLoading: false } : previous);
+      }).finally(() => {
+        if (viewerDetailController.current === controller) viewerDetailController.current = null;
+      });
+    }
   };
   const openCommentImage = (comment: Comment, index: number, source: HTMLElement | null = null) => {
+    viewerDetailController.current?.abort();
+    viewerDetailController.current = null;
     const images = commentImages(comment);
     if (!images.length) return;
-    showImage({ images, index: Math.max(0, Math.min(index, images.length - 1)), title: comment.author, heading: `${comment.author} 的评论图片`, source: 'comment' }, source);
+    showImage({ images, livePhotos: comment.livePhotos, index: Math.max(0, Math.min(index, images.length - 1)), title: comment.author, heading: `${comment.author} 的评论图片`, source: 'comment' }, source);
   };
   const changeViewedImage = (index: number) => {
     setImage(previous => previous ? { ...previous, index } : null);
@@ -311,8 +340,7 @@ export default function App() {
     if (!root || (toComments && !target)) return;
     const bounds = root.getBoundingClientRect();
     const scale = bounds.height / root.offsetHeight || 1;
-    const toolbarHeight = root.querySelector<HTMLElement>('.detail-toolbar')?.offsetHeight ?? 0;
-    const top = toComments && target ? Math.max(0, root.scrollTop + (target.getBoundingClientRect().top - bounds.top) / scale - toolbarHeight - 8) : 0;
+    const top = toComments && target ? Math.max(0, root.scrollTop + (target.getBoundingClientRect().top - bounds.top) / scale - 8) : 0;
     const behavior = prefs.animations && !window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant';
     root.scrollTo({ top, behavior });
   };
@@ -327,8 +355,20 @@ export default function App() {
     const extras = posts.flatMap(p => p.topics);
     setCommunities(previous => mergeCommunities(previous, extras));
   }, [posts]);
-  useEffect(() => { if (desktop) void windowAction('scale', prefs.zoom, showSidebar, windowHeight, windowWidth).catch(error => notify(errorOf(error).message)); }, [prefs.zoom, showSidebar, windowHeight, windowWidth, maximized]);
-  const updatePost = (post: Post) => { feed.setPosts(previous => previous.map(p => p.id === post.id ? post : p)); setSelected(previous => previous?.id === post.id ? post : previous); };
+  useEffect(() => {
+    if (!desktop) return;
+    if (skipNextWindowScale.current) { skipNextWindowScale.current = false; return; }
+    if (maximized) { pendingScaleOnRestore.current = true; return; }
+    programmaticResizeUntil.current = performance.now() + 600;
+    void windowAction('scale', prefs.zoom, showSidebar, windowHeight, windowWidth).catch(error => notify(errorOf(error).message));
+    // Maximize/restore uses native window.maximize()/unmaximize(); only re-apply scale if settings changed while maximized.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefs.zoom, showSidebar, windowHeight, windowWidth]);
+  const updatePost = (post: Post) => {
+    feed.setPosts(previous => previous.map(p => p.id === post.id ? post : p));
+    setSelected(previous => previous?.id === post.id ? post : previous);
+    setImage(previous => previous?.source === 'post' && previous.postId === post.id ? { ...previous, livePhotos: { ...previous.livePhotos, ...post.livePhotos }, liveLoading: false } : previous);
+  };
   const requestDetail = async (id: number, pageNumber = 1) => {
     if (detailRequest.current !== id) return;
     if (pageNumber > 1 && detailController.current) return;
@@ -348,6 +388,7 @@ export default function App() {
     } catch (error) {
       if (detailRequest.current === id && !controller.signal.aborted && detailController.current === controller) {
         failedDetailPage.current = pageNumber; setDetailError(errorOf(error));
+        setImage(previous => previous?.source === 'post' && previous.postId === id ? { ...previous, liveLoading: false } : previous);
       }
     } finally {
       if (detailController.current === controller) { detailController.current = null; setDetailLoading(false); }
@@ -515,14 +556,34 @@ export default function App() {
       clearTimeout(zoomTimer.current); pendingZoom.current = undefined;
       clearTimeout(heightTimer.current); pendingHeight.current = undefined;
       clearTimeout(widthTimer.current); pendingWidth.current = undefined;
+      clearTimeout(dragResizeTimer.current);
       setPrefs(preferences);
       for (const [key, value] of [['heybox.preferences', preferences], ['heybox.community-filter', filter], ['heybox.bookmarks', bookmarks], ['heybox.history', history], ['heybox.home-communities', savedHomeCommunities], ['heybox.blocked-keywords', blockedKeywords]]) await api('stateSet', { key, value });
       await windowAction('close');
     } catch (error) { notify(errorOf(error).message); }
   };
 
+  const dragSyncRef = useRef<() => void>(() => {});
+  dragSyncRef.current = () => {
+    if (!desktop || !prefsHydrated || maximized || minimized || closed) return;
+    if (performance.now() < programmaticResizeUntil.current) return;
+    if (window.outerWidth >= window.screen.availWidth && window.outerHeight >= window.screen.availHeight) return;
+    const zoomScale = prefs.zoom / 100 || 1;
+    const nextWidth = Math.max(600, Math.min(1600, Math.round(window.innerWidth / zoomScale)));
+    const nextHeight = Math.max(480, Math.min(1200, Math.round(window.innerHeight / zoomScale)));
+    if (nextWidth === windowWidth && nextHeight === windowHeight) return;
+    setWidthDraft(nextWidth); setHeightDraft(nextHeight);
+    pendingWidth.current = nextWidth; pendingHeight.current = nextHeight;
+    clearTimeout(dragResizeTimer.current);
+    dragResizeTimer.current = setTimeout(() => {
+      pendingWidth.current = undefined; pendingHeight.current = undefined;
+      skipNextWindowScale.current = true;
+      setPrefs(previous => ({ ...previous, windowWidth: nextWidth, windowHeight: nextHeight }));
+    }, 350);
+  };
+
   useEffect(() => {
-    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    const onResize = () => { setViewport({ width: window.innerWidth, height: window.innerHeight }); dragSyncRef.current(); };
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const onTheme = () => setSystemDark(media.matches);
     window.addEventListener('resize', onResize); media.addEventListener('change', onTheme);
@@ -618,7 +679,9 @@ export default function App() {
   const baseWidth = windowWidth;
   const availableWidth = Math.max(1, viewport.width - (maximized || desktop ? 0 : 48));
   const availableHeight = Math.max(1, viewport.height - (maximized || desktop ? 0 : 64));
-  const fit = Math.min(scale, availableWidth / baseWidth, availableHeight / windowHeight);
+  const fit = desktop
+    ? Math.min(scale, availableWidth / 600, availableHeight / 480)
+    : Math.min(scale, availableWidth / baseWidth, availableHeight / windowHeight);
   const frameWidth = maximized || desktop ? availableWidth : baseWidth * fit;
   const frameHeight = maximized || desktop ? availableHeight : windowHeight * fit;
   const windowStyle = { width: frameWidth, height: frameHeight };
@@ -685,29 +748,34 @@ export default function App() {
   return <div className={`desktop-stage theme-${theme} ${prefs.animations ? '' : 'no-motion'} ${hasVT ? 'has-view-transition' : ''} ${docking ? 'is-docking' : ''} ${maximized ? 'is-maximized' : ''} ${desktop ? 'native-desktop' : ''}`}>
     {(closed || minimized) ? <div className="preview-rest"><img className="brand-mark" src="/branding/heybox-icon.png" alt="小黑盒盒图标" /><h2>{closed ? '窗口已关闭' : '已收起到任务栏'}</h2><p>当前为前端窗口演示</p><button className="primary-button" onClick={() => { setClosed(false); setMinimized(false); }}>重新打开社区</button></div> :
     <div className="desktop-window" style={windowStyle}>
+      {desktop && !maximized && RESIZE_EDGES.map(edge => <div key={edge} aria-hidden="true" className={`resize-handle resize-${edge}`} onMouseDown={event => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void resizeWindow(edge).catch(error => notify(errorOf(error).message));
+      }} />)}
       <div className="window-inner" style={{ width: frameWidth / fit, height: frameHeight / fit, transform: `scale(${fit})` }}>
         <header className="titlebar" onMouseDown={event => {
           if (event.button !== 0 || !(event.target instanceof Element) || event.target.closest('button, a, input, textarea, select, [role="button"], [contenteditable], .titlebar-search, .page-dropdown')) return;
           void windowAction('drag').catch(error => notify(errorOf(error).message));
         }}>
-          <div className="page-menu-wrap"><button className={`page-menu ${menu ? 'active' : ''}`} onClick={() => setMenu(!menu)} aria-expanded={menu} aria-label="切换页面"><span>{page}</span><ChevronDown size={15} /></button>
-            {(menu || menuPresence.mounted) && <><button className={`menu-dismiss ${menuPresence.closing ? 'is-closing' : ''}`} tabIndex={-1} aria-label="收起菜单" onClick={() => setMenu(false)} /><nav className={`page-dropdown ${menuPresence.closing ? 'is-closing' : ''}`}>{([{ name: '首页', icon: Home }, { name: '我的收藏', icon: Bookmark }, { name: '浏览记录', icon: PanelTop }] as const).map(item => <button key={item.name} className={page === item.name ? 'selected' : ''} onClick={() => goPage(item.name)}><item.icon size={16} />{item.name}{page === item.name && <Check size={14} />}</button>)}</nav></>}
+          <div className="page-menu-wrap">{selected ? <button className="page-menu page-back" onClick={() => { setMenu(false); leavePost(); }} aria-label="返回"><ArrowLeft size={17} /><span>返回</span></button> : <button className={`page-menu ${menu ? 'active' : ''}`} onClick={() => setMenu(!menu)} aria-expanded={menu} aria-label="切换页面"><span>{page}</span><ChevronDown size={15} /></button>}
+            {!selected && (menu || menuPresence.mounted) && <><button className={`menu-dismiss ${menuPresence.closing ? 'is-closing' : ''}`} tabIndex={-1} aria-label="收起菜单" onClick={() => setMenu(false)} /><nav className={`page-dropdown ${menuPresence.closing ? 'is-closing' : ''}`}>{([{ name: '首页', icon: Home }, { name: '我的收藏', icon: Bookmark }, { name: '浏览记录', icon: PanelTop }] as const).map(item => <button key={item.name} className={page === item.name ? 'selected' : ''} onClick={() => goPage(item.name)}><item.icon size={16} />{item.name}{page === item.name && <Check size={14} />}</button>)}</nav></>}
           </div>
           <div className="titlebar-search"><Search size={14} /><input ref={searchRef} aria-label="搜索帖子或社区" placeholder="搜索帖子、社区" value={search} onChange={e => { setSearch(e.target.value); setSelected(null); }} />{search ? <button aria-label="清空搜索" onClick={() => setSearch('')}><X size={13} /></button> : <kbd>{prefs.shortcuts ? shortcutLabel(keybindings.search) : ''}</kbd>}</div>
-          <div className="titlebar-right"><button className="icon-button" title="设置" aria-label="设置" onClick={() => setModal('settings')}><Settings size={18} /></button><button className="icon-button" title="用户" aria-label="用户" onClick={() => setModal('user')}>{account?.avatarUrl ? <img className="titlebar-avatar" src={account.avatarUrl} alt="当前用户头像" referrerPolicy="no-referrer" /> : <User size={18} />}</button><span className="titlebar-divider" /><button className={`window-control pin-control ${alwaysOnTop ? 'is-pinned' : ''}`} title={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-label={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-pressed={alwaysOnTop} disabled={pinPending} onClick={() => void toggleWindowPin()}>{alwaysOnTop ? <PinOff size={16} /> : <Pin size={16} />}</button><button className="window-control" title="最小化" aria-label="最小化" onClick={() => desktop ? void windowAction('minimize').catch(error => notify(errorOf(error).message)) : setMinimized(true)}><Minus size={17} /></button><button className="window-control" title={maximized ? '还原窗口' : '最大化'} aria-label={maximized ? '还原窗口' : '最大化'} onClick={async () => { try { if (desktop) await windowAction('maximize'); setMaximized(previous => !previous); } catch (error) { notify(errorOf(error).message); } }}><Maximize2 size={13} /></button><button className="window-control close-control" title="关闭" aria-label="关闭窗口" onClick={() => desktop ? void closeWindow() : prefs.exit === 'tray' ? setMinimized(true) : setClosed(true)}><X size={18} /></button></div>
+          <div className="titlebar-right"><button className="icon-button" title="设置" aria-label="设置" onClick={() => setModal('settings')}><Settings size={18} /></button><button className="icon-button" title="用户" aria-label="用户" onClick={() => setModal('user')}>{account?.avatarUrl ? <img className="titlebar-avatar" src={account.avatarUrl} alt="当前用户头像" referrerPolicy="no-referrer" /> : <User size={18} />}</button><span className="titlebar-divider" /><button className={`window-control pin-control ${alwaysOnTop ? 'is-pinned' : ''}`} title={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-label={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-pressed={alwaysOnTop} disabled={pinPending} onClick={() => void toggleWindowPin()}>{alwaysOnTop ? <PinOff size={16} /> : <Pin size={16} />}</button><button className="window-control" title="最小化" aria-label="最小化" onClick={() => desktop ? void windowAction('minimize').catch(error => notify(errorOf(error).message)) : setMinimized(true)}><Minus size={17} /></button><button className="window-control" title={maximized ? '还原窗口' : '最大化'} aria-label={maximized ? '还原窗口' : '最大化'} onClick={async () => { try { const nextMaximized = !maximized; clearTimeout(dragResizeTimer.current); pendingWidth.current = undefined; pendingHeight.current = undefined; programmaticResizeUntil.current = performance.now() + 800; if (desktop) await windowAction('maximize'); setMaximized(nextMaximized); if (desktop && !nextMaximized && pendingScaleOnRestore.current) { pendingScaleOnRestore.current = false; void windowAction('scale', prefs.zoom, showSidebar, windowHeight, windowWidth).catch(error => notify(errorOf(error).message)); } } catch (error) { notify(errorOf(error).message); } }}><Maximize2 size={13} /></button><button className="window-control close-control" title="关闭" aria-label="关闭窗口" onClick={() => desktop ? void closeWindow() : prefs.exit === 'tray' ? setMinimized(true) : setClosed(true)}><X size={18} /></button></div>
         </header>
 
         <div className="content-scroll" ref={contentRef}>
           <main className={`main-layout ${showSidebar ? '' : 'sidebar-hidden'}`}>
             <section className="feed-column">
               {selected ? <div className="post-detail">
-                <div className="detail-toolbar"><button className="back-button" onClick={leavePost}><ArrowLeft size={16} />返回</button></div>
-                {isPhotoPost && <ImageGallery images={selected.images} index={galleryIndex} title={selected.title} onChange={setGalleryIndex} onOpen={source => openImage(selected, Math.min(galleryIndex, selected.images.length - 1), source)} />}
+                {isPhotoPost && <ImageGallery images={selected.images} livePhotos={selected.livePhotos} liveLoading={detailLoading} suspended={!!image} index={galleryIndex} title={selected.title} onChange={setGalleryIndex} onOpen={source => openImage(selected, Math.min(galleryIndex, selected.images.length - 1), source)} />}
                 <button className="author-line detail-author" aria-label={`查看 ${selected.author} 的主页`} onClick={() => void showProfile(selected)}><Avatar post={selected} /><div><strong>{selected.author}<Badges post={selected} /></strong><small>{postTime(selected)}{selected.ipLocation?.trim() && <><span className="meta-dot">·</span><span className="ip-location">{selected.ipLocation}</span></>}</small></div></button>
                 <h1><RichText text={selected.title} /></h1>{!isPhotoPost && topicBadges(selected)}
                 {detailLoading && !comments.length && <><span className="sr-only" role="status">正在读取帖子与评论…</span>{commentsSkeleton && <CommentsSkeleton />}</>}
                 {detailError && !comments.length && <ErrorNotice error={detailError} retry={() => void requestDetail(selected.id, failedDetailPage.current)} login={() => setModal('user')} />}
-                <div className="post-body">{selected.body.map((p,index) => <p key={index}><RichText text={p} /></p>)}{!isPhotoPost && selected.images.map((src, index) => <button className="detail-image" key={src} aria-label={`查看正文图片 ${index + 1}`} onClick={event => openImage(selected, index, event.currentTarget.querySelector('img'))}><FadeImage src={src} alt={`${selected.title} 图片 ${index + 1}`} referrerPolicy="no-referrer" /></button>)}{selected.videoUrl && <video controls preload="none" src={selected.videoUrl} />}</div>
+                <div className="post-body">{selected.body.map((p,index) => <p key={index}><RichText text={p} /></p>)}{!isPhotoPost && selected.images.map((src, index) => { const liveUrl = liveUrlOf(src, selected.livePhotos); return <DetailBodyImage key={src} src={src} alt={`${selected.title} 图片 ${index + 1}`} label={`查看正文图片 ${index + 1}`} liveUrl={liveUrl} liveHint={!liveUrl && isLivePhotoHint(src)} liveLoading={detailLoading} suspended={!!image} onOpen={source => openImage(selected, index, source)} />; })}{selected.videoUrl && <video controls preload="none" src={selected.videoUrl} />}</div>
                 {isPhotoPost && topicBadges(selected)}
                 {actions(selected)}<div className="comments-heading" ref={commentsRef}><h3>评论</h3><span>{selected.comments}</span><span className="comment-sort">热门评论</span></div>
                 {comments.map(comment => <CommentThread key={`${selected.id}:${comment.id}`} comment={comment} onReply={c => { setReplyTarget(c); focusReplyBox(); }} onProfile={c => showPersonProfile(c.userId, c.author, c.avatarUrl, c.level)} onLogin={() => setModal('user')} onImage={openCommentImage} onLike={likeComment} popping={pop?.kind === 'comment' && pop.id === comment.id} />)}
@@ -727,7 +795,7 @@ export default function App() {
                 {search && <div className="search-summary">“{search}” 的搜索结果 <span>{visiblePosts.length} 篇</span></div>}
                 {feed.loading && !posts.length && <><span className="sr-only" role="status">正在读取小黑盒社区…</span>{feedSkeleton && <FeedSkeleton />}</>}
                 {feed.error && !posts.length && <ErrorNotice error={feed.error} retry={feed.reload} login={() => setModal('user')} />}
-                <div className="post-list">{visiblePosts.map(post => <article className="post-card" key={post.id} data-post-id={post.id} onClick={event => { if (!(event.target as Element).closest('button, a, input, textarea, select, [role="button"]')) openPost(post); }}><button className="post-content" onClick={() => openPost(post)}><h2><RichText text={post.title} /></h2><p><RichText text={post.excerpt} /></p></button>{post.images.length > 0 && <div className={`post-images ${post.images.length === 1 ? 'single-image' : ''}`}>{post.images.slice(0, 3).map((src, index) => <button key={src} onClick={event => openImage(post, index, event.currentTarget.querySelector('img'))} aria-label={`查看 ${post.title} 的图片 ${index + 1}`}><FadeImage src={src} alt={`${post.title} 配图 ${index + 1}`} loading="lazy" referrerPolicy="no-referrer" /><span><Maximize2 size={14} /></span>{index === 2 && post.images.length > 3 && <span className="image-count">共{post.images.length}张</span>}</button>)}</div>}<div className="post-footer"><button className="author-line post-author" aria-label={`查看 ${post.author} 的资料`} onClick={() => void showProfile(post)}><Avatar post={post} /><div><strong><span className="author-name">{post.author}</span><Badges post={post} /></strong><small>{postTime(post)}{post.kind && <><span className="meta-dot">·</span>{post.kind}</>}</small></div></button><div className="post-footer-right">{topicBadges(post)}{actions(post)}</div></div></article>)}</div>
+                <div className="post-list">{visiblePosts.map(post => <article className="post-card" key={post.id} data-post-id={post.id} onClick={event => { if (!(event.target as Element).closest('button, a, input, textarea, select, [role="button"]')) openPost(post); }}><button className="post-content" onClick={() => openPost(post)}><h2><RichText text={post.title} /></h2><p><RichText text={post.excerpt} /></p></button>{post.images.length > 0 && <div className={`post-images ${post.images.length === 1 ? 'single-image' : ''}`}>{post.images.slice(0, 3).map((src, index) => <button key={src} onClick={event => openImage(post, index, event.currentTarget.querySelector('img'))} aria-label={`查看 ${post.title} 的图片 ${index + 1}`}><FadeImage src={src} alt={`${post.title} 配图 ${index + 1}`} loading="lazy" referrerPolicy="no-referrer" />{hasLivePhoto(src, post.livePhotos) && <LiveBadge />}<span><Maximize2 size={14} /></span>{index === 2 && post.images.length > 3 && <span className="image-count">共{post.images.length}张</span>}</button>)}</div>}<div className="post-footer"><button className="author-line post-author" aria-label={`查看 ${post.author} 的资料`} onClick={() => void showProfile(post)}><Avatar post={post} /><div><strong><span className="author-name">{post.author}</span><Badges post={post} /></strong><small>{postTime(post)}{post.kind && <><span className="meta-dot">·</span>{post.kind}</>}</small></div></button><div className="post-footer-right">{topicBadges(post)}{actions(post)}</div></div></article>)}</div>
                 {!feed.loading && !feed.error && !feed.hasMore && !visiblePosts.length && <div className="empty-state"><Search size={30} strokeWidth={1.3} /><h3>{page === '我的收藏' ? '把喜欢的帖子留在这里' : page === '浏览记录' ? '还没有浏览记录' : '没有符合条件的帖子'}</h3><p>{page === '我的收藏' ? '点击帖子下方的收藏，下次随时回来看看。' : page === '浏览记录' ? '打开一篇帖子后，会在这里留下记录。' : '换个搜索词，或在设置中检查社区与关键词屏蔽。'}</p><button className="secondary-button" onClick={() => page === '首页' ? (setSearch(''), setActiveCommunity(null)) : goPage('首页')}>{page === '首页' ? '返回推荐' : '去首页看看'}</button></div>}
                 {feed.error && posts.length > 0 && <ErrorNotice error={feed.error} retry={() => void feed.loadMore()} login={() => setModal('user')} />}
                 {page === '首页' && feed.hasMore && !feed.error && <div className="feed-end" ref={feedEndRef} role="status">{feed.loading ? '正在加载更多…' : '继续下滑加载更多'}</div>}{visiblePosts.length > 0 && !feed.hasMore && <div className="feed-end"><span />暂时看到这里<span /></div>}
@@ -749,7 +817,7 @@ export default function App() {
         {(modal === 'user' || userPresence.mounted) && <Modal title="你的社区账号" closing={userPresence.closing} onClose={() => setModal(null)}><LoginPanel account={account} onAccount={loginChanged} notify={notify} /></Modal>}
         {profileData && <Modal title="盒友主页" wide closing={profilePresence.closing} onClose={() => setProfile(null)}><UserHome key={profileData.id} initial={profileData} onOpenPost={post => { setProfile(null); openPost(post); postOriginProfile.current = profileData; }} onLogin={() => { setProfile(null); setModal('user'); }} /></Modal>}
 
-        {imageData && <Modal title={imageData.heading} wide variant="image" closing={imagePresence.closing} morphing={imageMorphing} onClose={closeImage}><ImageGallery images={imageData.images} index={imageData.index} title={imageData.title} label={imageData.source === 'comment' ? '评论图片' : '帖子图片'} onChange={changeViewedImage} expanded /></Modal>}
+        {imageData && <Modal title={imageData.heading} wide variant="image" closing={imagePresence.closing} morphing={imageMorphing} onClose={closeImage}><ImageGallery images={imageData.images} livePhotos={imageData.livePhotos} liveLoading={!!imageData.liveLoading} suspended={imagePresence.closing} index={imageData.index} title={imageData.title} label={imageData.source === 'comment' ? '评论图片' : '帖子图片'} onChange={changeViewedImage} expanded /></Modal>}
         {notice && <div className={`toast ${noticeClosing ? 'is-closing' : ''}`} role="status"><Check size={15} />{notice}</div>}
       </div>
     </div>}

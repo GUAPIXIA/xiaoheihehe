@@ -10,6 +10,32 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     LogicalSize, Manager, WindowEvent,
 };
+use tauri_runtime::ResizeDirection;
+
+const MIN_WINDOW_WIDTH: f64 = 600.;
+const MIN_WINDOW_HEIGHT: f64 = 480.;
+
+fn min_window_size(zoom: u32, max_w: f64, max_h: f64) -> LogicalSize<f64> {
+    let scale = (zoom as f64 / 100.).max(1.);
+    LogicalSize::new(
+        (MIN_WINDOW_WIDTH * scale).min(max_w.max(1.)),
+        (MIN_WINDOW_HEIGHT * scale).min(max_h.max(1.)),
+    )
+}
+
+fn parse_resize_direction(direction: &str) -> Option<ResizeDirection> {
+    match direction {
+        "n" => Some(ResizeDirection::North),
+        "s" => Some(ResizeDirection::South),
+        "e" => Some(ResizeDirection::East),
+        "w" => Some(ResizeDirection::West),
+        "ne" => Some(ResizeDirection::NorthEast),
+        "nw" => Some(ResizeDirection::NorthWest),
+        "se" => Some(ResizeDirection::SouthEast),
+        "sw" => Some(ResizeDirection::SouthWest),
+        _ => None,
+    }
+}
 
 fn scaled_window_size(
     zoom: u32,
@@ -33,7 +59,7 @@ async fn command(state: tauri::State<'_, Backend>, request: Command) -> Result<V
 
 #[tauri::command]
 fn window_action(
-    window: tauri::WebviewWindow,
+    window: tauri::Window,
     state: tauri::State<'_, Backend>,
     action: String,
     zoom: Option<u32>,
@@ -41,6 +67,7 @@ fn window_action(
     window_height: Option<u32>,
     window_width: Option<u32>,
     always_on_top: Option<bool>,
+    direction: Option<String>,
 ) -> Result<()> {
     let fail = |_| AppError::new("window", "窗口操作失败");
     match action.as_str() {
@@ -53,6 +80,13 @@ fn window_action(
             }
         }
         "drag" => window.start_dragging().map_err(fail),
+        "resize" => {
+            let dir = direction
+                .as_deref()
+                .and_then(parse_resize_direction)
+                .ok_or_else(AppError::invalid)?;
+            window.start_resize_dragging(dir).map_err(fail)
+        }
         "alwaysOnTop" => window
             .set_always_on_top(always_on_top.ok_or_else(AppError::invalid)?)
             .map_err(fail),
@@ -89,14 +123,20 @@ fn window_action(
                     )
                 })
                 .unwrap_or((1920., 1080.));
+            let min_size = min_window_size(zoom, max_w, max_h);
+            window.set_min_size(Some(min_size)).map_err(fail)?;
+            let target = scaled_window_size(
+                zoom,
+                show_sidebar.unwrap_or(false),
+                height,
+                window_width,
+                max_w,
+                max_h,
+            );
             window
-                .set_size(scaled_window_size(
-                    zoom,
-                    show_sidebar.unwrap_or(false),
-                    height,
-                    window_width,
-                    max_w,
-                    max_h,
+                .set_size(LogicalSize::new(
+                    target.width.max(min_size.width),
+                    target.height.max(min_size.height),
                 ))
                 .map_err(fail)?;
             window.center().map_err(fail)
@@ -279,5 +319,25 @@ mod tests {
                 assert!((size.width / size.height - normal.width / normal.height).abs() < 1e-9);
             }
         }
+    }
+
+    #[test]
+    fn min_window_size_never_drops_below_settings_minimum_and_fits_monitor() {
+        let normal = min_window_size(100, 1920., 1080.);
+        assert_eq!(normal.width, 600.);
+        assert_eq!(normal.height, 480.);
+        let zoomed_out = min_window_size(50, 1920., 1080.);
+        assert_eq!(zoomed_out.width, 600.);
+        assert_eq!(zoomed_out.height, 480.);
+        let zoomed_in = min_window_size(125, 1920., 1080.);
+        assert_eq!(zoomed_in.width, 750.);
+        assert_eq!(zoomed_in.height, 600.);
+        let capped = min_window_size(300, 1600., 900.);
+        assert_eq!(capped.width, 1600.);
+        assert_eq!(capped.height, 900.);
+        for dir in ["n", "s", "e", "w", "ne", "nw", "se", "sw"] {
+            assert!(parse_resize_direction(dir).is_some());
+        }
+        assert!(parse_resize_direction("center").is_none());
     }
 }

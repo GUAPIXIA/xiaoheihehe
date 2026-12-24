@@ -146,6 +146,8 @@ pub struct Post {
     pub likes: u64,
     pub comments: u64,
     pub images: Vec<String>,
+    #[serde(default)]
+    pub live_photos: std::collections::BTreeMap<String, String>,
     pub level: u64,
     pub medal_url: String,
     pub medal_name: String,
@@ -174,11 +176,12 @@ pub fn plain_text(input: &str) -> String {
         .collect::<Vec<_>>()
         .join("")
 }
-fn post_body(input: &str) -> (Vec<String>, Vec<String>) {
+fn post_body(input: &str) -> (Vec<String>, Vec<String>, std::collections::BTreeMap<String, String>) {
     let parsed = serde_json::from_str::<Value>(input).ok();
     if let Some(blocks) = parsed.as_ref().and_then(Value::as_array) {
         let mut paragraphs = vec![];
         let mut images = vec![];
+        let mut live_photos = std::collections::BTreeMap::new();
         for block in blocks {
             match block["type"].as_str().unwrap_or("") {
                 "text" => {
@@ -187,19 +190,26 @@ fn post_body(input: &str) -> (Vec<String>, Vec<String>) {
                         paragraphs.push(text);
                     }
                 }
-                "img" | "image" => {
-                    let image = image_url(&Value::String(first(block, &["url", "text"])));
+                "img" | "image" | "live" | "live_photo" => {
+                    let image = image_url(&Value::String(first(block, &["url", "thumb", "text"])));
                     if !image.is_empty() {
+                        let live = image_url(&Value::String(first(
+                            block,
+                            &["live_url", "liveUrl", "video_url"],
+                        )));
+                        if !live.is_empty() {
+                            live_photos.entry(image.clone()).or_insert(live);
+                        }
                         images.push(image);
                     }
                 }
                 _ => {}
             }
         }
-        return (paragraphs, images);
+        return (paragraphs, images, live_photos);
     }
     if input.is_empty() {
-        return (vec![], vec![]);
+        return (vec![], vec![], std::collections::BTreeMap::new());
     }
     let document = Html::parse_fragment(input);
     let images = document
@@ -216,6 +226,7 @@ fn post_body(input: &str) -> (Vec<String>, Vec<String>) {
             vec![text]
         },
         images,
+        std::collections::BTreeMap::new(),
     )
 }
 pub fn post(v: &Value) -> Option<Post> {
@@ -231,22 +242,29 @@ pub fn post(v: &Value) -> Option<Post> {
         author
     };
     let topics = communities(&v["topics"]);
-    let mut images: Vec<String> = v["imgs"]
-        .as_array()
-        .or_else(|| v["thumbs"].as_array())
-        .map(|a| {
-            a.iter()
-                .map(|v| {
-                    if v.is_string() {
-                        image_url(v)
-                    } else {
-                        image_url(&v["url"])
+    let mut images = vec![];
+    let mut live_photos = std::collections::BTreeMap::new();
+    if let Some(a) = v["imgs"].as_array().or_else(|| v["thumbs"].as_array()) {
+        for item in a {
+            let url = if item.is_string() {
+                image_url(item)
+            } else {
+                image_url(&Value::String(first(item, &["url", "thumb", "src"])))
+            };
+            if !url.is_empty() {
+                if item.is_object() {
+                    let live = image_url(&Value::String(first(
+                        item,
+                        &["live_url", "liveUrl", "video_url"],
+                    )));
+                    if !live.is_empty() {
+                        live_photos.entry(url.clone()).or_insert(live);
                     }
-                })
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+                }
+                images.push(url);
+            }
+        }
+    }
     let medal = user["medal"]
         .as_array()
         .and_then(|a| a.first())
@@ -254,8 +272,11 @@ pub fn post(v: &Value) -> Option<Post> {
         .unwrap_or(Value::Null);
     let excerpt = plain_text(&first(v, &["description", "summary", "text"]));
     let raw_body = first(v, &["content", "text", "description"]);
-    let (body, body_images) = post_body(&raw_body);
+    let (body, body_images, body_live) = post_body(&raw_body);
     images.extend(body_images);
+    for (cover, live) in body_live {
+        live_photos.entry(cover).or_insert(live);
+    }
     let mut seen = std::collections::HashSet::new();
     images.retain(|url| seen.insert(url.clone()));
     let time = first(v, &["formated_time", "formatted_time", "time"]);
@@ -292,6 +313,7 @@ pub fn post(v: &Value) -> Option<Post> {
         likes: number(&v["link_award_num"]),
         comments: number(&v["comment_num"]),
         images,
+        live_photos,
         level: number(&user["level_info"]["level"]),
         medal_url: image_url(&medal["img_url"]),
         medal_name: text(&medal["name"]),
@@ -344,7 +366,7 @@ impl Filter {
 }
 // Upstream comment images arrive in several shapes: an object array (url/thumb/src),
 // a string array, or one `;`-separated string produced by the web editor.
-fn collect_image_candidates(value: &Value, out: &mut Vec<String>) {
+fn collect_image_candidates(value: &Value, out: &mut Vec<(String, String)>) {
     match value {
         Value::Array(items) => {
             for item in items {
@@ -356,26 +378,38 @@ fn collect_image_candidates(value: &Value, out: &mut Vec<String>) {
                 .iter()
                 .find_map(|key| map.get(*key).map(text).filter(|s| !s.is_empty()));
             if let Some(found) = picked {
-                out.push(found);
+                let live = ["live_url", "liveUrl", "video_url"]
+                    .iter()
+                    .find_map(|key| map.get(*key).map(text).filter(|s| !s.is_empty()))
+                    .unwrap_or_default();
+                out.push((found, live));
             }
         }
         Value::String(s) => out.extend(
             s.split(';')
                 .map(str::trim)
                 .filter(|part| !part.is_empty())
-                .map(str::to_owned),
+                .map(|part| (part.to_owned(), String::new())),
         ),
         _ => (),
     }
 }
-fn comment_images(v: &Value) -> Vec<String> {
+fn comment_images(v: &Value) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
     let mut candidates = vec![];
     collect_image_candidates(&v["imgs"], &mut candidates);
-    let mut images: Vec<String> = candidates
-        .iter()
-        .map(|s| image_url(&Value::String(s.clone())))
-        .filter(|url| !url.is_empty())
-        .collect();
+    let mut images = vec![];
+    let mut live_photos = std::collections::BTreeMap::new();
+    for (raw_url, raw_live) in candidates {
+        let url = image_url(&Value::String(raw_url));
+        if url.is_empty() {
+            continue;
+        }
+        let live = image_url(&Value::String(raw_live));
+        if !live.is_empty() {
+            live_photos.entry(url.clone()).or_insert(live);
+        }
+        images.push(url);
+    }
     if images.is_empty() {
         // Some payloads inline images in the comment HTML instead of `imgs`.
         let html = first(v, &["text", "content"]);
@@ -393,7 +427,7 @@ fn comment_images(v: &Value) -> Vec<String> {
     }
     let mut seen = std::collections::HashSet::new();
     images.retain(|url| seen.insert(url.clone()));
-    images
+    (images, live_photos)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +442,8 @@ pub struct Comment {
     pub text: String,
     #[serde(default)]
     pub images: Vec<String>,
+    #[serde(default)]
+    pub live_photos: std::collections::BTreeMap<String, String>,
     pub likes: u64,
     #[serde(default)]
     pub supported: bool,
@@ -447,6 +483,7 @@ fn comment(v: &Value, root: Option<u64>) -> Option<Comment> {
         .as_array()
         .and_then(|a| a.first())
         .unwrap_or(&Value::Null);
+    let (images, live_photos) = comment_images(v);
     Some(Comment {
         id,
         user_id: {
@@ -461,7 +498,8 @@ fn comment(v: &Value, root: Option<u64>) -> Option<Comment> {
         author: name,
         avatar_url: image_url(&Value::String(first(user, &["avatar", "avartar"]))),
         text: plain_text(&first(v, &["text", "content"])),
-        images: comment_images(v),
+        images,
+        live_photos,
         likes: number(&v["up"]).max(number(&v["support_num"])),
         // The web client treats exactly is_support === 1 as "liked by me"; 2 means cancelled.
         supported: number(&v["is_support"]) == 1,
@@ -816,5 +854,43 @@ mod tests {
         })))
         .unwrap();
         assert_eq!(missing["createdAt"], serde_json::json!(0));
+    }
+    #[test]
+    fn live_photo_urls_are_extracted_safely_for_posts_and_comments() {
+        let blocks = serde_json::json!([
+            {"type":"text","text":"实况测试"},
+            {"type":"img","url":"https://imgheybox1.max-c.com/live/2026/07/27/a/thumb.jpeg","live_url":"https://imgheybox.max-c.com/live/2026/07/27/a/jpeg/video.mp4"},
+            {"type":"img","url":"https://imgheybox1.max-c.com/live/2026/09/05/b.webp","live_url":"//imgheybox.max-c.com/live/2026/09/05/b/webp/video.mov"},
+            {"type":"img","url":"https://imgheybox1.max-c.com/bbs/2026/09/05/static.webp"},
+            {"type":"img","url":"https://imgheybox1.max-c.com/live/2026/09/05/bad.webp","live_url":"http://insecure.example/video.mp4"}
+        ]);
+        let p = post(&serde_json::json!({"linkid":186754739,"link_tag":27,"text":blocks.to_string()})).unwrap();
+        assert_eq!(p.images.len(), 4);
+        assert_eq!(
+            p.live_photos.get("https://imgheybox1.max-c.com/live/2026/07/27/a/thumb.jpeg").map(String::as_str),
+            Some("https://imgheybox.max-c.com/live/2026/07/27/a/jpeg/video.mp4")
+        );
+        assert_eq!(
+            p.live_photos.get("https://imgheybox1.max-c.com/live/2026/09/05/b.webp").map(String::as_str),
+            Some("https://imgheybox.max-c.com/live/2026/09/05/b/webp/video.mov")
+        );
+        assert!(!p.live_photos.contains_key("https://imgheybox1.max-c.com/bbs/2026/09/05/static.webp"));
+        assert!(!p.live_photos.contains_key("https://imgheybox1.max-c.com/live/2026/09/05/bad.webp"));
+
+        let list = comments(&serde_json::json!({"comments":[{"commentid":50,"user":{"username":"a"},"text":"评论实况","imgs":[
+            {"url":"https://imgheybox1.max-c.com/live/c.jpeg","live_url":"https://imgheybox.max-c.com/live/c/video.mp4"},
+            {"url":"https://imgheybox1.max-c.com/bbs/d.jpeg","live_url":"javascript:alert(1)"}
+        ]}]}));
+        assert_eq!(
+            list[0].live_photos.get("https://imgheybox1.max-c.com/live/c.jpeg").map(String::as_str),
+            Some("https://imgheybox.max-c.com/live/c/video.mp4")
+        );
+        assert!(!list[0].live_photos.contains_key("https://imgheybox1.max-c.com/bbs/d.jpeg"));
+
+        // Older cached JSON without livePhotos still deserializes cleanly.
+        let legacy_post: Post = serde_json::from_value(serde_json::json!({"id":1,"userId":"1","author":"a","avatar":"a","avatarUrl":"","color":"","time":"","title":"t","excerpt":"","body":[],"topicIds":[],"topics":[],"likes":0,"comments":0,"images":[],"level":0,"medalUrl":"","medalName":"","liked":false,"followed":false,"createdAt":0,"kind":"图文","videoUrl":"","isCy":false})).unwrap();
+        assert!(legacy_post.live_photos.is_empty());
+        let legacy_comment: Comment = serde_json::from_value(serde_json::json!({"id":1,"author":"a","avatar":"a","avatarUrl":"","text":"t","likes":0,"time":"","rootId":1})).unwrap();
+        assert!(legacy_comment.live_photos.is_empty());
     }
 }

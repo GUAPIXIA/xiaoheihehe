@@ -1,5 +1,5 @@
 ﻿param(
-  [string]$Server = 'admin@47.92.7.207',
+  [string]$Server = 'root@124.156.228.149',
   [Parameter(Mandatory = $true)][string]$Notes,
   [string]$Installer
 )
@@ -32,7 +32,7 @@ if ($LASTEXITCODE) { throw 'Cannot create remote staging directory.' }
 if ($LASTEXITCODE) { throw 'Installer upload failed.' }
 & scp -o BatchMode=yes -- (Join-Path $stage 'manifest.json') "${Server}:$remote/manifest.json"
 if ($LASTEXITCODE) { throw 'Manifest upload failed.' }
-& ssh -o BatchMode=yes $Server "sudo -n python3 /opt/xiaoheihehe-updates/publish.py $remote"
+& ssh -o BatchMode=yes $Server "python3 /opt/xiaoheihehe-updates/publish.py $remote"
 if ($LASTEXITCODE) { throw 'Publishing failed; latest version was not changed.' }
 $online = Invoke-RestMethod -Uri 'https://cjbtj.xyz/xiaoheihehe/api/version' -Headers @{ 'Cache-Control' = 'no-cache' }
 if ($online.version -ne $version -or $online.sha256 -ne $manifest.sha256) { throw 'Public version verification failed.' }

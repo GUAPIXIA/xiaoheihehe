@@ -5,6 +5,7 @@ import type { Comment } from './data';
 import { Badges, ErrorNotice, postTime } from './Online';
 import { RichText } from './Emoji';
 import { FadeImage } from './FadeImage';
+import { hasLivePhoto, LiveBadge } from './livePhoto';
 
 interface ReplyPage { comments: Comment[]; hasMore: boolean; lastval: string }
 // Upstream may include empty/unsafe entries; only active http(s) or same-origin "/path" images are rendered.
@@ -19,10 +20,11 @@ export function commentImages(comment: Comment): string[] {
   }
   return images;
 }
-function CommentImage({ src, alt, label, onOpen }: { src: string; alt: string; label: string; onOpen: (source: HTMLElement | null) => void }) {
+function CommentImage({ src, alt, label, live, onOpen }: { src: string; alt: string; label: string; live?: boolean; onOpen: (source: HTMLElement | null) => void }) {
   const [failed, setFailed] = useState(false);
   return <button type="button" className={`comment-image${failed ? ' is-error' : ''}`} aria-label={label} title={label} onClick={event => onOpen(event.currentTarget.querySelector('img'))}>
     <FadeImage src={src} alt={alt} loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+    {live && !failed && <LiveBadge />}
     {failed && <span className="comment-image-error" aria-hidden="true"><RefreshCw size={12} />加载失败</span>}
   </button>;
 }
@@ -30,7 +32,7 @@ function CommentImages({ comment, onImage }: { comment: Comment; onImage: (c: Co
   const images = commentImages(comment);
   if (!images.length) return null;
   return <div className={`comment-images${images.length === 1 ? ' comment-images-single' : ''}`}>
-    {images.map((src, index) => <CommentImage key={src} src={src} alt={`${comment.author} 的评论图片 ${index + 1}`} label={`查看 ${comment.author} 的评论图片 ${index + 1}`} onOpen={source => onImage(comment, index, source)} />)}
+    {images.map((src, index) => <CommentImage key={src} src={src} alt={`${comment.author} 的评论图片 ${index + 1}`} label={`查看 ${comment.author} 的评论图片 ${index + 1}`} live={hasLivePhoto(src, comment.livePhotos)} onOpen={source => onImage(comment, index, source)} />)}
   </div>;
 }
 export function CommentThread({ comment, onReply, onProfile, onLogin, onImage, onLike, popping = false }: { comment: Comment; onReply: (c: Comment) => void; onProfile: (c: Comment) => void; onLogin: () => void; onImage: (c: Comment, index: number, source: HTMLElement | null) => void; onLike: (c: Comment) => void; popping?: boolean }) {

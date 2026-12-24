@@ -49,7 +49,7 @@ npm install
 npm run desktop
 ```
 
-桌面端通过 Tauri 直接调用 Rust，不需要启动独立后台服务。窗口无原生标题栏，禁止拖拽调整尺寸，设置支持 50–300% 缩放；滑动条停止操作 300 毫秒后应用，预设比例立即生效；超过屏幕可用尺寸时自动适配。
+桌面端通过 Tauri 直接调用 Rust，不需要启动独立后台服务。窗口无原生标题栏，支持拖拽四边与四角调整窗口尺寸（最小不低于设置页的 600 × 480），设置支持 50–300% 缩放；滑动条停止操作 300 毫秒后应用，预设比例立即生效；超过屏幕可用尺寸时自动适配。
 
 ## 浏览器开发预览
 
@@ -77,7 +77,7 @@ npm run desktop:build
 
 Windows 构建脚本自动寻找 MSVC 和 SDK，避免误用 Git 的同名链接工具。安装包生成于 `target/release/bundle/nsis/`。程序依赖系统 WebView2；缺少时由安装器下载运行时。
 
-发布程序为 `target/release/小黑盒盒.exe`，安装包为 `target/release/bundle/nsis/小黑盒盒_0.2.0_x64-setup.exe`。用户修改后的图标位于 `public/branding/heybox-icon.png`，用于网页、关于页、Windows 程序和托盘；修改它后需要重新生成 `src-tauri/icons/` 中的 Windows 图标再打包。
+发布程序为 `target/release/小黑盒盒.exe`，安装包为 `target/release/bundle/nsis/小黑盒盒_0.3.0_x64-setup.exe`。用户修改后的图标位于 `public/branding/heybox-icon.png`，用于网页、关于页、Windows 程序和托盘；修改它后需要重新生成 `src-tauri/icons/` 中的 Windows 图标再打包。
 
 安装器同时部署独立的 `shortcut-icon-rounded.ico`，桌面和开始菜单快捷方式使用该文件。安装或升级时保留快捷方式原有属性并通知 Windows 刷新图标；交互安装结束时再次处理，以覆盖完成页新建的桌面快捷方式。
 
