@@ -53,7 +53,10 @@ svg { flex-shrink: 0; }
 .page-menu-wrap { position: relative; min-width: 108px; }
 .page-menu { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 650; padding: 4px 0; }
 .page-menu svg { color: var(--secondary); }
-.page-menu.page-back { gap: 6px; }
+.page-menu.page-back { position: relative; z-index: 9; gap: 6px; height: 40px; margin-left: -19px; padding: 0 19px; width: calc(100% + 19px); border-radius: 6px; }
+.page-menu.page-back::before { content: ''; position: absolute; inset: -4px -8px -16px 0; }
+.page-menu.page-back:hover { background: var(--hover); }
+.page-menu.page-back:hover svg { color: var(--text); }
 .page-dropdown { position: absolute; top: calc(100% + 6px); left: -8px; width: 182px; z-index: 12; background: var(--bg); border: 1px solid var(--line); box-shadow: 0 8px 30px #00000018; border-radius: 7px; padding: 6px; animation: appear .13s ease-out; }
 .page-dropdown button { display: flex; align-items: center; width: 100%; padding: 11px 10px; font-size: 13px; gap: 10px; border-radius: 4px; }
 .page-dropdown button svg:last-child:not(:first-child) { margin-left: auto; }
@@ -349,7 +352,7 @@ button.gallery-image { cursor: zoom-in; }
 .gallery-navigation .gallery-arrow:not(:disabled):hover { background: var(--hover); }
 .post-detail { background: var(--bg); padding: 20px 20px 22px; margin-top: 20px; border-radius: 6px; }
 .post-detail h1 { font-size: 23px; line-height: 1.6; margin: 18px 0 12px; font-weight: 650; }
-.post-body { font-size: 14px; line-height: 2; }.post-body p { margin: 20px 0; }.detail-image { padding: 0; width: 100%; display: block; margin: 14px 0; }.detail-image img { width: 100%; border-radius: 5px; display: block; }
+.post-body { font-size: 14px; line-height: 2; }.post-body p { margin: 20px 0; white-space: pre-line; }.post-body .post-heading { font-size: 18px; line-height: 1.5; font-weight: 650; margin: 26px 0 12px; color: var(--text); }.post-body .post-subheading { font-size: 16px; line-height: 1.5; font-weight: 600; margin: 22px 0 10px; color: var(--text); }.post-body .post-quote { margin: 16px 0; padding: 10px 14px; border-left: 3px solid var(--line); background: var(--soft); border-radius: 0 5px 5px 0; color: var(--secondary); white-space: pre-line; }.detail-figure { margin: 14px 0; }.detail-figure .detail-image { margin: 0; }.detail-image-caption { margin-top: 6px; font-size: 12px; line-height: 1.6; color: var(--muted); text-align: center; }.detail-image { padding: 0; width: 100%; display: block; margin: 14px 0; }.detail-image img { width: 100%; border-radius: 5px; display: block; }
 .post-detail > .post-actions { padding: 20px 0; border-bottom: 1px solid var(--line); }
 .comments-heading { display: flex; align-items: center; gap: 7px; margin: 25px 0 18px; font-size: 12px; color: var(--muted); }.comments-heading h3 { font-size: 15px; font-weight: 600; color: var(--text); margin: 0; }.comment-sort { margin-left: auto; font-size: 11px; }
 /* Right gap keeps comment like buttons clear of the floating chrome (zoom pill, nav circles). */
@@ -402,9 +405,8 @@ button.gallery-image { cursor: zoom-in; }
 .user-home-post-meta { display: flex; justify-content: space-between; gap: 12px; font-size: 10px; color: var(--muted); margin-top: 10px; }
 .user-home-post-meta > span:last-child { display: inline-flex; align-items: center; gap: 6px; }
 .comment-author-tag { background: var(--text); color: var(--bg); padding: 1px 4px; border-radius: 2px; font-size: 9px; }
-.pinned-comment { padding-left: 30px; }
-.comment-pin { position: absolute; left: 0; top: 0; width: 32px; height: 32px; background: #292d32; color: #fff; clip-path: polygon(0 0, 100% 0, 0 100%); pointer-events: none; }
-.comment-pin > span { position: absolute; left: -1px; top: 5px; width: 24px; line-height: 12px; font-size: 9px; text-align: center; transform: rotate(-45deg); }
+.comment-pin { display: inline-flex; align-items: center; gap: 2px; padding: 0 5px; height: 15px; line-height: 1; border-radius: 3px; font-size: 9px; font-weight: 600; color: #436a94; background: #52769d18; border: 1px solid #52769d33; flex-shrink: 0; }
+.theme-dark .comment-pin { color: #8cb7e6; background: #52769d28; border-color: #8cb7e63d; }
 .comment-replies { margin-top: 12px; padding: 10px 12px; border-radius: 5px; background: var(--soft); }
 .sub-comment + .sub-comment { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
 .sub-comment p { margin: 5px 0; }
@@ -483,7 +485,7 @@ button.gallery-image { cursor: zoom-in; }
   transition: color var(--motion-fast) var(--motion-ease-out);
 }
 @media (hover: hover) {
-  .primary-button:active, .secondary-button:active, .icon-button:active, .window-control:active,
+  .primary-button:active, .secondary-button:active, .icon-button:active, .window-control:active, .page-menu.page-back:active,
   .comment-like:active, .post-actions button:active, .emoji-toggle:active, .composer-collapse:active {
     transform: scale(.97);
   }

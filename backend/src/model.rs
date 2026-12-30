@@ -128,6 +128,26 @@ pub fn communities(v: &Value) -> Vec<Community> {
     result
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum BodyBlock {
+    Text {
+        text: String,
+    },
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Quote {
+        text: String,
+    },
+    Image {
+        url: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        caption: String,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Post {
@@ -141,6 +161,8 @@ pub struct Post {
     pub title: String,
     pub excerpt: String,
     pub body: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<BodyBlock>,
     pub topic_ids: Vec<u64>,
     pub topics: Vec<Community>,
     pub likes: u64,
@@ -176,58 +198,350 @@ pub fn plain_text(input: &str) -> String {
         .collect::<Vec<_>>()
         .join("")
 }
-fn post_body(input: &str) -> (Vec<String>, Vec<String>, std::collections::BTreeMap<String, String>) {
+// Unify Heybox CDN mirror hosts and thumbnail query transforms (e.g. imgheybox.max-c.com vs
+// imgheybox1.max-c.com?imageMogr2/...) so HTML inline images and trailing `type: "img"`
+// summary blocks deduplicate to a single entry without affecting unrelated hosts.
+fn image_dedup_key(raw: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(raw) {
+        if let Some(host) = parsed.host_str() {
+            let is_heybox_img = host == "imgheybox.max-c.com"
+                || host
+                    .strip_prefix("imgheybox")
+                    .and_then(|rest| rest.strip_suffix(".max-c.com"))
+                    .is_some_and(|digits| {
+                        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+                    });
+            if is_heybox_img {
+                return format!("heybox-img:{}", parsed.path());
+            }
+        }
+    }
+    raw.to_owned()
+}
+fn normalize_block_text(input: &str) -> String {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').map(str::trim).collect();
+    let Some(start) = lines.iter().position(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    let end = lines.iter().rposition(|line| !line.is_empty()).unwrap();
+    lines[start..=end].join("\n")
+}
+#[derive(Default)]
+struct BodyBuilder {
+    paragraphs: Vec<String>,
+    blocks: Vec<BodyBlock>,
+    images: Vec<String>,
+    image_keys: std::collections::HashMap<String, String>,
+    live_photos: std::collections::BTreeMap<String, String>,
+}
+impl BodyBuilder {
+    fn push_text(&mut self, text: String) {
+        let cleaned = normalize_block_text(&text);
+        if cleaned.is_empty() {
+            return;
+        }
+        self.paragraphs.push(cleaned.clone());
+        self.blocks.push(BodyBlock::Text { text: cleaned });
+    }
+    fn push_heading(&mut self, level: u8, text: String) {
+        let cleaned = normalize_block_text(&text);
+        if cleaned.is_empty() {
+            return;
+        }
+        self.paragraphs.push(cleaned.clone());
+        self.blocks.push(BodyBlock::Heading {
+            level,
+            text: cleaned,
+        });
+    }
+    fn push_quote(&mut self, text: String) {
+        let cleaned = normalize_block_text(&text);
+        if cleaned.is_empty() {
+            return;
+        }
+        self.paragraphs.push(cleaned.clone());
+        self.blocks.push(BodyBlock::Quote { text: cleaned });
+    }
+    fn push_image(&mut self, url: String, caption: String, live: String, emit_block: bool) {
+        if url.is_empty() {
+            return;
+        }
+        let key = image_dedup_key(&url);
+        if let Some(existing) = self.image_keys.get(&key).cloned() {
+            if !live.is_empty() {
+                self.live_photos.entry(existing).or_insert(live);
+            }
+            return;
+        }
+        self.image_keys.insert(key, url.clone());
+        self.images.push(url.clone());
+        if !live.is_empty() {
+            self.live_photos.entry(url.clone()).or_insert(live);
+        }
+        if emit_block {
+            self.blocks.push(BodyBlock::Image {
+                url,
+                caption: caption.trim().to_owned(),
+            });
+        }
+    }
+}
+fn html_img_info(el: scraper::ElementRef<'_>) -> Option<(String, String, String)> {
+    let url = ["data-original", "src", "data-src"]
+        .iter()
+        .filter_map(|attr| el.value().attr(attr))
+        .map(|raw| image_url(&Value::String(raw.into())))
+        .find(|u| !u.is_empty())?;
+    let live = ["data-live-url", "live_url", "live-url"]
+        .iter()
+        .filter_map(|attr| el.value().attr(attr))
+        .map(|raw| image_url(&Value::String(raw.into())))
+        .find(|u| !u.is_empty())
+        .unwrap_or_default();
+    let caption = el
+        .value()
+        .attr("data-description")
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    Some((url, caption, live))
+}
+fn is_blocked_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script" | "style" | "iframe" | "object" | "noscript" | "template"
+    )
+}
+fn has_valid_img(el: scraper::ElementRef<'_>) -> bool {
+    for child in el.children() {
+        if let Some(child_el) = scraper::ElementRef::wrap(child) {
+            let tag = child_el.value().name().to_ascii_lowercase();
+            if is_blocked_tag(&tag) {
+                continue;
+            }
+            if tag == "img" && html_img_info(child_el).is_some() {
+                return true;
+            }
+            if has_valid_img(child_el) {
+                return true;
+            }
+        }
+    }
+    false
+}
+fn collect_inline_text(el: scraper::ElementRef<'_>, buf: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            scraper::Node::Text(t) => buf.push_str(&t.text),
+            scraper::Node::Element(_) => {
+                if let Some(child_el) = scraper::ElementRef::wrap(child) {
+                    let tag = child_el.value().name().to_ascii_lowercase();
+                    if is_blocked_tag(&tag) {
+                        continue;
+                    }
+                    if tag == "br" {
+                        buf.push('\n');
+                    } else {
+                        collect_inline_text(child_el, buf);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn flush_html_pending(
+    pending: &mut String,
+    in_quote: bool,
+    list_prefix: &mut Option<String>,
+    out: &mut BodyBuilder,
+) {
+    let raw = std::mem::take(pending);
+    let cleaned = normalize_block_text(&raw);
+    if cleaned.is_empty() {
+        return;
+    }
+    let text = if let Some(prefix) = list_prefix.take() {
+        format!("{prefix}{cleaned}")
+    } else {
+        cleaned
+    };
+    if in_quote {
+        out.push_quote(text);
+    } else {
+        out.push_text(text);
+    }
+}
+fn walk_html_element(
+    el: scraper::ElementRef<'_>,
+    pending: &mut String,
+    in_quote: bool,
+    list_prefix: &mut Option<String>,
+    out: &mut BodyBuilder,
+) {
+    for child in el.children() {
+        match child.value() {
+            scraper::Node::Text(t) => pending.push_str(&t.text),
+            scraper::Node::Element(_) => {
+                let Some(child_el) = scraper::ElementRef::wrap(child) else {
+                    continue;
+                };
+                let tag = child_el.value().name().to_ascii_lowercase();
+                if is_blocked_tag(&tag) {
+                    continue;
+                }
+                match tag.as_str() {
+                    "br" => pending.push('\n'),
+                    "img" => {
+                        if let Some((url, caption, live)) = html_img_info(child_el) {
+                            flush_html_pending(pending, in_quote, list_prefix, out);
+                            out.push_image(url, caption, live, true);
+                        }
+                    }
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        flush_html_pending(pending, in_quote, list_prefix, out);
+                        if !has_valid_img(child_el) {
+                            let mut heading = String::new();
+                            collect_inline_text(child_el, &mut heading);
+                            let level = if matches!(tag.as_str(), "h1" | "h2") {
+                                2
+                            } else {
+                                3
+                            };
+                            out.push_heading(level, heading);
+                        } else {
+                            walk_html_element(child_el, pending, in_quote, list_prefix, out);
+                            flush_html_pending(pending, in_quote, list_prefix, out);
+                        }
+                    }
+                    "blockquote" => {
+                        flush_html_pending(pending, in_quote, list_prefix, out);
+                        let block_start = out.blocks.len();
+                        let para_start = out.paragraphs.len();
+                        walk_html_element(child_el, pending, true, list_prefix, out);
+                        flush_html_pending(pending, true, list_prefix, out);
+                        // Collapse multi-paragraph text-only blockquotes into a single quote block.
+                        if out.blocks.len() > block_start + 1
+                            && out.blocks[block_start..]
+                                .iter()
+                                .all(|b| matches!(b, BodyBlock::Quote { .. }))
+                        {
+                            let joined = out.blocks[block_start..]
+                                .iter()
+                                .filter_map(|b| match b {
+                                    BodyBlock::Quote { text } => Some(text.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            out.blocks.truncate(block_start);
+                            out.paragraphs.truncate(para_start);
+                            out.push_quote(joined);
+                        }
+                    }
+                    "ul" | "ol" => {
+                        flush_html_pending(pending, in_quote, list_prefix, out);
+                        let ordered = tag == "ol";
+                        let mut index = child_el
+                            .value()
+                            .attr("start")
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .unwrap_or(1);
+                        for li in child_el.children() {
+                            if let Some(li_el) = scraper::ElementRef::wrap(li) {
+                                if li_el.value().name().eq_ignore_ascii_case("li") {
+                                    let mut item_prefix = Some(if ordered {
+                                        let prefix = format!("{index}. ");
+                                        index += 1;
+                                        prefix
+                                    } else {
+                                        "• ".to_owned()
+                                    });
+                                    walk_html_element(
+                                        li_el,
+                                        pending,
+                                        in_quote,
+                                        &mut item_prefix,
+                                        out,
+                                    );
+                                    flush_html_pending(pending, in_quote, &mut item_prefix, out);
+                                } else {
+                                    walk_html_element(li_el, pending, in_quote, list_prefix, out);
+                                }
+                            }
+                        }
+                        flush_html_pending(pending, in_quote, list_prefix, out);
+                    }
+                    "p" | "div" | "section" | "article" | "figure" | "figcaption" | "header"
+                    | "footer" | "main" | "aside" | "pre" | "table" | "thead" | "tbody"
+                    | "tfoot" | "tr" | "dl" | "dt" | "dd" | "li" | "hr" => {
+                        flush_html_pending(pending, in_quote, list_prefix, out);
+                        walk_html_element(child_el, pending, in_quote, list_prefix, out);
+                        flush_html_pending(pending, in_quote, list_prefix, out);
+                    }
+                    _ => {
+                        walk_html_element(child_el, pending, in_quote, list_prefix, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn parse_html_into(html: &str, out: &mut BodyBuilder) {
+    if html.trim().is_empty() {
+        return;
+    }
+    let document = Html::parse_fragment(html);
+    let mut pending = String::new();
+    let mut list_prefix = None;
+    walk_html_element(
+        document.root_element(),
+        &mut pending,
+        false,
+        &mut list_prefix,
+        out,
+    );
+    flush_html_pending(&mut pending, false, &mut list_prefix, out);
+}
+fn post_body(input: &str) -> BodyBuilder {
+    let mut out = BodyBuilder::default();
     let parsed = serde_json::from_str::<Value>(input).ok();
     if let Some(blocks) = parsed.as_ref().and_then(Value::as_array) {
-        let mut paragraphs = vec![];
-        let mut images = vec![];
-        let mut live_photos = std::collections::BTreeMap::new();
         for block in blocks {
             match block["type"].as_str().unwrap_or("") {
+                "html" => {
+                    parse_html_into(&text(&block["text"]), &mut out);
+                }
                 "text" => {
-                    let text = plain_text(&text(&block["text"]));
-                    if !text.trim().is_empty() {
-                        paragraphs.push(text);
-                    }
+                    let raw = text(&block["text"]);
+                    let cleaned = plain_text(&raw);
+                    out.push_text(cleaned);
+                }
+                "url" => {
+                    let raw = first(block, &["text", "url"]);
+                    let cleaned = plain_text(&raw);
+                    out.push_text(cleaned);
                 }
                 "img" | "image" | "live" | "live_photo" => {
                     let image = image_url(&Value::String(first(block, &["url", "thumb", "text"])));
-                    if !image.is_empty() {
-                        let live = image_url(&Value::String(first(
-                            block,
-                            &["live_url", "liveUrl", "video_url"],
-                        )));
-                        if !live.is_empty() {
-                            live_photos.entry(image.clone()).or_insert(live);
-                        }
-                        images.push(image);
-                    }
+                    let live = image_url(&Value::String(first(
+                        block,
+                        &["live_url", "liveUrl", "video_url"],
+                    )));
+                    out.push_image(image, String::new(), live, true);
                 }
                 _ => {}
             }
         }
-        return (paragraphs, images, live_photos);
+        return out;
     }
     if input.is_empty() {
-        return (vec![], vec![], std::collections::BTreeMap::new());
+        return out;
     }
-    let document = Html::parse_fragment(input);
-    let images = document
-        .select(&Selector::parse("img[src]").unwrap())
-        .filter_map(|node| node.value().attr("src"))
-        .map(|src| image_url(&Value::String(src.into())))
-        .filter(|url| !url.is_empty())
-        .collect();
-    let text = plain_text(input);
-    (
-        if text.trim().is_empty() {
-            vec![]
-        } else {
-            vec![text]
-        },
-        images,
-        std::collections::BTreeMap::new(),
-    )
+    parse_html_into(input, &mut out);
+    out
 }
 pub fn post(v: &Value) -> Option<Post> {
     let id = number(&v["linkid"]).max(number(&v["link_id"]));
@@ -242,8 +556,22 @@ pub fn post(v: &Value) -> Option<Post> {
         author
     };
     let topics = communities(&v["topics"]);
-    let mut images = vec![];
-    let mut live_photos = std::collections::BTreeMap::new();
+    let medal = user["medal"]
+        .as_array()
+        .and_then(|a| a.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let raw_excerpt = first(v, &["description", "summary"]);
+    let raw_body = first(v, &["content", "text", "description"]);
+    let mut parsed = post_body(&raw_body);
+    let excerpt = if !raw_excerpt.is_empty() {
+        plain_text(&raw_excerpt)
+    } else {
+        parsed.paragraphs.first().cloned().unwrap_or_default()
+    };
+    if parsed.paragraphs.is_empty() && !excerpt.is_empty() {
+        parsed.push_text(excerpt.clone());
+    }
     if let Some(a) = v["imgs"].as_array().or_else(|| v["thumbs"].as_array()) {
         for item in a {
             let url = if item.is_string() {
@@ -252,33 +580,25 @@ pub fn post(v: &Value) -> Option<Post> {
                 image_url(&Value::String(first(item, &["url", "thumb", "src"])))
             };
             if !url.is_empty() {
-                if item.is_object() {
-                    let live = image_url(&Value::String(first(
+                let live = if item.is_object() {
+                    image_url(&Value::String(first(
                         item,
                         &["live_url", "liveUrl", "video_url"],
-                    )));
-                    if !live.is_empty() {
-                        live_photos.entry(url.clone()).or_insert(live);
-                    }
-                }
-                images.push(url);
+                    )))
+                } else {
+                    String::new()
+                };
+                parsed.push_image(url, String::new(), live, false);
             }
         }
     }
-    let medal = user["medal"]
-        .as_array()
-        .and_then(|a| a.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let excerpt = plain_text(&first(v, &["description", "summary", "text"]));
-    let raw_body = first(v, &["content", "text", "description"]);
-    let (body, body_images, body_live) = post_body(&raw_body);
-    images.extend(body_images);
-    for (cover, live) in body_live {
-        live_photos.entry(cover).or_insert(live);
-    }
-    let mut seen = std::collections::HashSet::new();
-    images.retain(|url| seen.insert(url.clone()));
+    let BodyBuilder {
+        paragraphs: body,
+        blocks,
+        images,
+        live_photos,
+        ..
+    } = parsed;
     let time = first(v, &["formated_time", "formatted_time", "time"]);
     // Upstream bumps modify_at on every new comment/reply, so it is the latest
     // activity time rather than the publish time: a post published days ago but
@@ -308,6 +628,7 @@ pub fn post(v: &Value) -> Option<Post> {
         title: plain_text(&text(&v["title"])),
         excerpt,
         body,
+        blocks,
         topic_ids: topics.iter().map(|t| t.id).collect(),
         topics,
         likes: number(&v["link_award_num"]),
@@ -890,7 +1211,94 @@ mod tests {
         // Older cached JSON without livePhotos still deserializes cleanly.
         let legacy_post: Post = serde_json::from_value(serde_json::json!({"id":1,"userId":"1","author":"a","avatar":"a","avatarUrl":"","color":"","time":"","title":"t","excerpt":"","body":[],"topicIds":[],"topics":[],"likes":0,"comments":0,"images":[],"level":0,"medalUrl":"","medalName":"","liked":false,"followed":false,"createdAt":0,"kind":"图文","videoUrl":"","isCy":false})).unwrap();
         assert!(legacy_post.live_photos.is_empty());
+        assert!(legacy_post.blocks.is_empty());
         let legacy_comment: Comment = serde_json::from_value(serde_json::json!({"id":1,"author":"a","avatar":"a","avatarUrl":"","text":"t","likes":0,"time":"","rootId":1})).unwrap();
         assert!(legacy_comment.live_photos.is_empty());
+    }
+    #[test]
+    fn html_article_blocks_preserve_paragraphs_order_and_deduplicate_heybox_mirrors() {
+        // Mirrors real web-editor article payload (post 201501337):
+        // block[0] is {"type":"html","text":"<p>...<img data-original='...'/>..."}
+        // followed by summary {"type":"img","url":"https://imgheybox1.max-c.com/...?imageMogr2/..."} blocks.
+        let html = concat!(
+            "<p>今天的 GitHub 每日热榜前 10。</p>",
+            "<p></p>",
+            "<h2>【第1名】agent-sprite-forge</h2>",
+            "<p><img data-description=\"效果预览\" data-original=\"https://imgheybox.max-c.com/web/bbs/2026/12/28/a/thumb.png\" data-width=\"1200\"/></p>",
+            "<p>项目介绍：第一行<br/>第二行</p>",
+            "<blockquote><p>引用第一句</p><p>引用第二句</p></blockquote>",
+            "<ul><li>要点一</li><li>要点二</li></ul>",
+            "<ol start=\"3\"><li>步骤三</li></ol>",
+            "<p><img data-gameid=\"12345\"/><img src=\"javascript:alert(1)\"/><script>evil()</script></p>",
+            "<p><img data-original=\"https://imgheybox.max-c.com/web/bbs/2026/12/28/b/thumb.png\"/></p>",
+            "<p>结语</p>"
+        );
+        let raw_blocks = serde_json::json!([
+            {"type": "html", "text": html},
+            {"type": "img", "url": "https://imgheybox1.max-c.com/web/bbs/2026/12/28/a/thumb.png?imageMogr2/auto-orient/format/jpg/thumbnail/850x1450%3E"},
+            {"type": "img", "url": "https://imgheybox1.max-c.com/web/bbs/2026/12/28/b/thumb.png?imageMogr2/auto-orient/format/jpg/thumbnail/850x1450%3E"},
+            {"type": "url", "text": "https://github.com/example/repo"}
+        ]);
+        let p = post(&serde_json::json!({
+            "linkid": 201501337,
+            "link_tag": 11,
+            "title": "GitHub热榜前10：开源微信客户端上榜",
+            "description": "今天的 GitHub 每日热榜前 10。",
+            "text": raw_blocks.to_string(),
+        }))
+        .unwrap();
+
+        assert_eq!(p.kind, "文章");
+        assert_eq!(
+            p.images,
+            vec![
+                "https://imgheybox.max-c.com/web/bbs/2026/12/28/a/thumb.png",
+                "https://imgheybox.max-c.com/web/bbs/2026/12/28/b/thumb.png",
+            ]
+        );
+        assert_eq!(
+            p.blocks,
+            vec![
+                BodyBlock::Text { text: "今天的 GitHub 每日热榜前 10。".into() },
+                BodyBlock::Heading { level: 2, text: "【第1名】agent-sprite-forge".into() },
+                BodyBlock::Image {
+                    url: "https://imgheybox.max-c.com/web/bbs/2026/12/28/a/thumb.png".into(),
+                    caption: "效果预览".into(),
+                },
+                BodyBlock::Text { text: "项目介绍：第一行\n第二行".into() },
+                BodyBlock::Quote { text: "引用第一句\n引用第二句".into() },
+                BodyBlock::Text { text: "• 要点一".into() },
+                BodyBlock::Text { text: "• 要点二".into() },
+                BodyBlock::Text { text: "3. 步骤三".into() },
+                BodyBlock::Image {
+                    url: "https://imgheybox.max-c.com/web/bbs/2026/12/28/b/thumb.png".into(),
+                    caption: String::new(),
+                },
+                BodyBlock::Text { text: "结语".into() },
+                BodyBlock::Text { text: "https://github.com/example/repo".into() },
+            ]
+        );
+        assert_eq!(p.body.len(), 9);
+        assert_eq!(p.body[0], "今天的 GitHub 每日热榜前 10。");
+        assert_eq!(p.body[2], "项目介绍：第一行\n第二行");
+        assert_eq!(p.body[3], "引用第一句\n引用第二句");
+        assert_eq!(p.body[8], "https://github.com/example/repo");
+    }
+    #[test]
+    fn excerpt_does_not_leak_raw_json_block_arrays() {
+        let blocks = serde_json::json!([
+            {"type": "text", "text": ""},
+            {"type": "img", "text": "/storage/emulated/0/local.jpeg", "url": "https://imgheybox1.max-c.com/bbs/a/thumb.jpeg"}
+        ]);
+        let p = post(&serde_json::json!({
+            "linkid": 194082427,
+            "link_tag": 27,
+            "title": "泰拉梗图",
+            "text": blocks.to_string(),
+        }))
+        .unwrap();
+        assert!(p.excerpt.is_empty());
+        assert!(p.body.is_empty());
+        assert_eq!(p.images.len(), 1);
     }
 }

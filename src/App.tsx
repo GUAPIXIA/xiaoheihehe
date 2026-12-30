@@ -739,6 +739,49 @@ export default function App() {
     <button className={bookmarks.includes(post.id) ? 'is-saved' : ''} aria-label={`${bookmarks.includes(post.id) ? '取消收藏' : '收藏'} ${post.title}`} aria-pressed={bookmarks.includes(post.id)} onClick={() => { const saving = !bookmarks.includes(post.id); toggle(post.id, bookmarks, setBookmarks); if (saving) popNow('save', post.id); notify(saving ? '已保存到本地收藏' : '已取消本地收藏'); }}><Bookmark size={15} className={pop?.kind === 'save' && pop.id === post.id ? 'is-popping' : ''} /></button>
     <button className="post-more" aria-label={`更多操作 ${post.title}`} onClick={openFilter}><MoreHorizontal size={18} /></button>
   </div>;
+  const renderPostBody = (post: Post) => {
+    if (isPhotoPost || !post.blocks?.length) {
+      return <>
+        {post.body.map((p, index) => <p key={index}><RichText text={p} /></p>)}
+        {!isPhotoPost && post.images.map((src, index) => {
+          const liveUrl = liveUrlOf(src, post.livePhotos);
+          return <DetailBodyImage key={src} src={src} alt={`${post.title} 图片 ${index + 1}`} label={`查看正文图片 ${index + 1}`} liveUrl={liveUrl} liveHint={!liveUrl && isLivePhotoHint(src)} liveLoading={detailLoading} suspended={!!image} onOpen={source => openImage(post, index, source)} />;
+        })}
+      </>;
+    }
+    const renderedImages = new Set<string>();
+    let imageOrder = 0;
+    return <>
+      {post.blocks.map((block, index) => {
+        if (block.type === 'heading') {
+          return block.level <= 2
+            ? <h2 className="post-heading" key={index}><RichText text={block.text} /></h2>
+            : <h3 className="post-subheading" key={index}><RichText text={block.text} /></h3>;
+        }
+        if (block.type === 'quote') {
+          return <blockquote className="post-quote" key={index}><RichText text={block.text} /></blockquote>;
+        }
+        if (block.type === 'image') {
+          renderedImages.add(block.url);
+          const idx = post.images.indexOf(block.url);
+          const openIndex = idx >= 0 ? idx : imageOrder;
+          const displayIndex = imageOrder++;
+          const liveUrl = liveUrlOf(block.url, post.livePhotos);
+          return <figure className="detail-figure" key={`${block.url}-${index}`}>
+            <DetailBodyImage src={block.url} alt={block.caption || `${post.title} 图片 ${displayIndex + 1}`} label={`查看正文图片 ${displayIndex + 1}`} liveUrl={liveUrl} liveHint={!liveUrl && isLivePhotoHint(block.url)} liveLoading={detailLoading} suspended={!!image} onOpen={source => openImage(post, openIndex, source)} />
+            {block.caption && <figcaption className="detail-image-caption"><RichText text={block.caption} /></figcaption>}
+          </figure>;
+        }
+        return <p key={index}><RichText text={block.text} /></p>;
+      })}
+      {post.images.map((src, index) => {
+        if (renderedImages.has(src)) return null;
+        const displayIndex = imageOrder++;
+        const liveUrl = liveUrlOf(src, post.livePhotos);
+        return <DetailBodyImage key={src} src={src} alt={`${post.title} 图片 ${displayIndex + 1}`} label={`查看正文图片 ${displayIndex + 1}`} liveUrl={liveUrl} liveHint={!liveUrl && isLivePhotoHint(src)} liveLoading={detailLoading} suspended={!!image} onOpen={source => openImage(post, index, source)} />;
+      })}
+    </>;
+  };
 
   const profileData = profile ?? (profilePresence.mounted ? lastProfile.current : null);
   // Fallback exit keeps the last viewer content mounted while the panel fades out.
@@ -775,7 +818,7 @@ export default function App() {
                 <h1><RichText text={selected.title} /></h1>{!isPhotoPost && topicBadges(selected)}
                 {detailLoading && !comments.length && <><span className="sr-only" role="status">正在读取帖子与评论…</span>{commentsSkeleton && <CommentsSkeleton />}</>}
                 {detailError && !comments.length && <ErrorNotice error={detailError} retry={() => void requestDetail(selected.id, failedDetailPage.current)} login={() => setModal('user')} />}
-                <div className="post-body">{selected.body.map((p,index) => <p key={index}><RichText text={p} /></p>)}{!isPhotoPost && selected.images.map((src, index) => { const liveUrl = liveUrlOf(src, selected.livePhotos); return <DetailBodyImage key={src} src={src} alt={`${selected.title} 图片 ${index + 1}`} label={`查看正文图片 ${index + 1}`} liveUrl={liveUrl} liveHint={!liveUrl && isLivePhotoHint(src)} liveLoading={detailLoading} suspended={!!image} onOpen={source => openImage(selected, index, source)} />; })}{selected.videoUrl && <video controls preload="none" src={selected.videoUrl} />}</div>
+                <div className="post-body">{renderPostBody(selected)}{selected.videoUrl && <video controls preload="none" src={selected.videoUrl} />}</div>
                 {isPhotoPost && topicBadges(selected)}
                 {actions(selected)}<div className="comments-heading" ref={commentsRef}><h3>评论</h3><span>{selected.comments}</span><span className="comment-sort">热门评论</span></div>
                 {comments.map(comment => <CommentThread key={`${selected.id}:${comment.id}`} comment={comment} onReply={c => { setReplyTarget(c); focusReplyBox(); }} onProfile={c => showPersonProfile(c.userId, c.author, c.avatarUrl, c.level)} onLogin={() => setModal('user')} onImage={openCommentImage} onLike={likeComment} popping={pop?.kind === 'comment' && pop.id === comment.id} />)}
