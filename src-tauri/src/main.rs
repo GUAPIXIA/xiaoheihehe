@@ -148,6 +148,7 @@ fn window_action(
 fn is_allowed_external_url(url: &str) -> bool {
     url.starts_with("https://xiaoheihe.cn/")
         || url.starts_with("https://www.xiaoheihe.cn/")
+        || url.starts_with("https://chat.xiaoheihe.cn/")
         || url == "https://github.com/GUAPIXIA/xiaoheihehe"
         || url == "https://space.bilibili.com/455009957?spm_id_from=333.1007.0.0"
         || heybox_backend::update::allowed_download_url(url)

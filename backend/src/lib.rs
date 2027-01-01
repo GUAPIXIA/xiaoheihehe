@@ -1,4 +1,5 @@
 pub mod error;
+pub mod messages;
 pub mod model;
 mod service;
 mod signing;

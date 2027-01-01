@@ -11,6 +11,49 @@ export interface Qr { session: string; svg: string; expiresAt: number }
 export interface QrStatus { state: 'waiting' | 'scanned' | 'expired' | 'error' | 'success'; message?: string; account?: Account }
 export interface Bootstrap { account: Account | null; states: Record<string, unknown>; dataDirectory: string }
 export interface UpdateInfo { currentVersion: string; version: string; available: boolean; notes: string; publishedAt: string; platform: string; downloadUrl: string; sha256: string; size: number }
+export interface InteractiveTab { id: 'comment' | 'award' | 'follow' | 'at' | string; label: string }
+export interface MessageConversation {
+  key: string; id: string; entry: string; subEntry: string; userId: string;
+  title: string; preview: string; avatarUrl: string; avatarDarkUrl: string;
+  timestamp: number; isTop: boolean; unread: number;
+}
+export interface MessageConversationsResponse { conversations: MessageConversation[]; interactiveTabs: InteractiveTab[] }
+export interface InteractiveMessage {
+  id: string; messageType: number; timestamp: number; userId: string; username: string; avatarUrl: string;
+  text: string; replyToUser: string; replyToText: string; linkId: number; linkImg: string;
+  linkUser: string; linkTitle: string; linkDesc: string; rootCommentId: number; commentId: number;
+}
+export interface InteractiveMessagesResponse { items: InteractiveMessage[]; nextOffset: number; hasMore: boolean }
+export interface NotifyMessage {
+  id: string; timestamp: number; senderName: string; senderAvatar: string; title: string; text: string;
+  thumb: string; largeThumb: boolean; linkId?: number | null; officialUrl: string;
+}
+export interface NotifyMessagesResponse { title: string; items: NotifyMessage[]; nextOffset: number; lastval: string; hasMore: boolean }
+export interface ChatPeer { id: string; name: string; avatarUrl: string }
+export interface ChatMessage {
+  seq: string; senderId: string; msgType: number; content: string; imageUrl: string;
+  timestamp: number; linkId?: number | null; linkTitle: string; linkImg: string;
+}
+export interface ChatMessagesResponse {
+  sender: ChatPeer | null; recipient: ChatPeer | null; items: ChatMessage[];
+  nextOffset: number; nextSeq: string; hasMore: boolean;
+}
+export interface StrangerMessagesResponse { items: MessageConversation[]; nextOffset: number; hasMore: boolean }
+export interface DiscountGame {
+  appId: string; gameType: string; name: string; image: string; expired: boolean; isFree: boolean;
+  currentPrice: string; originalPrice: string; discount: string; discountDesc: string; deadline: string; officialUrl: string;
+}
+export interface DiscountGroup {
+  id: string; timestamp: number; datetime: string; platform: string; platformIcon: string;
+  description: string; maxDiscount: string; games: DiscountGame[];
+}
+export interface DiscountMessagesResponse { items: DiscountGroup[]; nextOffset: number; lastTimestamp: string; hasMore: boolean }
+export interface FavoritesPage { posts: Post[]; nextOffset: number; hasMore: boolean }
+export interface HistoryItem {
+  key: string; id: string; kind: 'link' | 'game' | 'wiki_article' | string; timestamp: number;
+  title: string; image: string; extraTag: string; linkId?: number | null; officialUrl: string;
+}
+export interface HistoryPage { items: HistoryItem[]; nextOffset: number; hasMore: boolean }
 
 export async function api<T>(type: string, payload?: unknown, signal?: AbortSignal): Promise<T> {
   const request = payload === undefined ? { type } : { type, payload };

@@ -1,5 +1,6 @@
 use crate::{
     error::{AppError, Result},
+    messages,
     model::{self, Filter, Post},
     signing,
     storage::{self, Storage},
@@ -64,6 +65,10 @@ pub enum Command {
         id: u64,
         #[serde(default = "one")]
         page: u32,
+        #[serde(default)]
+        root_comment_id: Option<u64>,
+        #[serde(default)]
+        comment_id: Option<u64>,
     },
     SubComments {
         root: u64,
@@ -104,9 +109,63 @@ pub enum Command {
         #[serde(default)]
         is_cy: bool,
     },
+    MessageConversations,
+    MessageInteractive {
+        tab: String,
+        #[serde(default)]
+        offset: u32,
+    },
+    MessageNotify {
+        #[serde(default)]
+        sub_entry: String,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        lastval: String,
+    },
+    MessageChat {
+        to_user_id: String,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        seq: String,
+    },
+    MessageStrangers {
+        #[serde(default)]
+        offset: u32,
+    },
+    MessageDiscounts {
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        last_timestamp: String,
+    },
+    Favorites {
+        #[serde(default)]
+        offset: u32,
+        #[serde(default = "default_width")]
+        width: u32,
+    },
+    Favorite {
+        id: u64,
+        favourited: bool,
+        #[serde(default)]
+        folder_id: Option<String>,
+    },
+    History {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default = "default_width")]
+        width: u32,
+    },
 }
 fn one() -> u32 {
     1
+}
+fn default_width() -> u32 {
+    604
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -441,25 +500,32 @@ impl Backend {
                 }
                 Ok(json!(out))
             }
-            Command::Detail { id, page } => {
+            Command::Detail {
+                id,
+                page,
+                root_comment_id,
+                comment_id,
+            } => {
                 if id == 0 || page == 0 || page > 1000 {
                     return Err(AppError::invalid());
                 }
                 let path = "/bbs/app/link/tree";
+                let mut params = vec![
+                    ("link_id".into(), id.to_string()),
+                    ("page".into(), page.to_string()),
+                    ("is_first".into(), if page == 1 { "1" } else { "0" }.into()),
+                    ("index".into(), "1".into()),
+                    ("limit".into(), "20".into()),
+                    ("owner_only".into(), "0".into()),
+                ];
+                if let Some(root) = root_comment_id.filter(|v| *v > 0) {
+                    params.push(("root_comment_id".into(), root.to_string()));
+                }
+                if let Some(cid) = comment_id.filter(|v| *v > 0) {
+                    params.push(("comment_id".into(), cid.to_string()));
+                }
                 let result = self
-                    .request(
-                        path,
-                        vec![
-                            ("link_id".into(), id.to_string()),
-                            ("page".into(), page.to_string()),
-                            ("is_first".into(), if page == 1 { "1" } else { "0" }.into()),
-                            ("index".into(), "1".into()),
-                            ("limit".into(), "20".into()),
-                            ("owner_only".into(), "0".into()),
-                        ],
-                        None,
-                        None,
-                    )
+                    .request(path, params, None, None)
                     .await
                     .map_err(|mut e| {
                         if e.code == "show_captcha" {
@@ -662,6 +728,298 @@ impl Backend {
                 )
                 .await?;
                 Ok(json!(true))
+            }
+            Command::MessageConversations => {
+                self.require_login().await?;
+                let result = self
+                    .request(
+                        "/bbs/app/user/message",
+                        vec![("list_type".into(), "2".into())],
+                        None,
+                        None,
+                    )
+                    .await?;
+                let (conversations, interactive_tabs) = messages::conversations(&result);
+                Ok(json!({
+                    "conversations": conversations,
+                    "interactiveTabs": interactive_tabs
+                }))
+            }
+            Command::MessageInteractive { tab, offset } => {
+                self.require_login().await?;
+                if offset > 1_000_000 {
+                    return Err(AppError::invalid());
+                }
+                let filter_param = match tab.as_str() {
+                    "comment" => ("list_type", "0"),
+                    "award" => ("list_type", "1"),
+                    "follow" => ("message_type", "4"),
+                    "at" => ("message_type", "16"),
+                    _ => return Err(AppError::invalid()),
+                };
+                const LIMIT: u32 = 20;
+                let result = self
+                    .request(
+                        "/bbs/app/user/message",
+                        vec![
+                            (filter_param.0.into(), filter_param.1.into()),
+                            ("offset".into(), offset.to_string()),
+                            ("limit".into(), LIMIT.to_string()),
+                        ],
+                        None,
+                        None,
+                    )
+                    .await?;
+                let raw_len = result["messages"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0) as u32;
+                let items = messages::interactive_messages(&result, &tab);
+                Ok(json!({
+                    "items": items,
+                    "nextOffset": offset + raw_len,
+                    "hasMore": raw_len >= LIMIT
+                }))
+            }
+            Command::MessageNotify {
+                sub_entry,
+                offset,
+                lastval,
+            } => {
+                self.require_login().await?;
+                if offset > 1_000_000 || sub_entry.len() > 64 || lastval.len() > 100 {
+                    return Err(AppError::invalid());
+                }
+                const LIMIT: u32 = 20;
+                let mut params = vec![
+                    ("offset".into(), offset.to_string()),
+                    ("limit".into(), LIMIT.to_string()),
+                    ("lastval".into(), lastval),
+                ];
+                if !sub_entry.is_empty() && sub_entry != "official_msg" {
+                    params.push(("sub_entry".into(), sub_entry.clone()));
+                }
+                let result = self
+                    .request("/bbs/notify/official_msg_v2/list", params, None, None)
+                    .await?;
+                let raw_len = result["messages"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0) as u32;
+                let (title, items, next_lastval) = messages::notify_messages(&result, &sub_entry);
+                Ok(json!({
+                    "title": title,
+                    "items": items,
+                    "nextOffset": offset + raw_len,
+                    "lastval": next_lastval,
+                    "hasMore": raw_len >= LIMIT
+                }))
+            }
+            Command::MessageChat {
+                to_user_id,
+                offset,
+                seq,
+            } => {
+                self.require_login().await?;
+                if to_user_id.is_empty()
+                    || to_user_id.len() > 20
+                    || !to_user_id.chars().all(|c| c.is_ascii_digit())
+                    || offset > 1_000_000
+                    || seq.len() > 100
+                {
+                    return Err(AppError::invalid());
+                }
+                const LIMIT: u32 = 30;
+                let mut params = vec![
+                    ("to_user_id".into(), to_user_id),
+                    ("offset".into(), offset.to_string()),
+                    ("limit".into(), LIMIT.to_string()),
+                ];
+                if !seq.is_empty() {
+                    params.push(("seq".into(), seq));
+                }
+                let result = self
+                    .request("/chatroom/v2/msg/user", params, None, None)
+                    .await?;
+                let raw_len = result["list"].as_array().map(Vec::len).unwrap_or(0) as u32;
+                let (sender, recipient, items, next_seq) = messages::chat_messages(&result);
+                Ok(json!({
+                    "sender": sender,
+                    "recipient": recipient,
+                    "items": items,
+                    "nextOffset": offset + raw_len,
+                    "nextSeq": next_seq,
+                    "hasMore": raw_len >= LIMIT
+                }))
+            }
+            Command::MessageStrangers { offset } => {
+                self.require_login().await?;
+                if offset > 1_000_000 {
+                    return Err(AppError::invalid());
+                }
+                const LIMIT: u32 = 20;
+                let result = self
+                    .request(
+                        "/chat/stranger_messages/",
+                        vec![
+                            ("offset".into(), offset.to_string()),
+                            ("limit".into(), LIMIT.to_string()),
+                        ],
+                        None,
+                        None,
+                    )
+                    .await?;
+                let raw_len = result["list"].as_array().map(Vec::len).unwrap_or(0) as u32;
+                let items = messages::strangers(&result);
+                Ok(json!({
+                    "items": items,
+                    "nextOffset": offset + raw_len,
+                    "hasMore": raw_len >= LIMIT
+                }))
+            }
+            Command::MessageDiscounts {
+                offset,
+                last_timestamp,
+            } => {
+                self.require_login().await?;
+                if offset > 1_000_000 || last_timestamp.len() > 64 {
+                    return Err(AppError::invalid());
+                }
+                let mut params = vec![
+                    ("message_type".into(), "8".into()),
+                    ("offset".into(), offset.to_string()),
+                ];
+                if !last_timestamp.is_empty() {
+                    params.push(("last_timestamp".into(), last_timestamp));
+                }
+                let result = self
+                    .request("/bbs/app/user/discount_message_v2", params, None, None)
+                    .await?;
+                let raw_len = result["msg_list"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0) as u32;
+                let (items, next_ts) = messages::discount_messages(&result);
+                Ok(json!({
+                    "items": items,
+                    "nextOffset": offset + raw_len,
+                    "lastTimestamp": next_ts,
+                    "hasMore": raw_len > 0
+                }))
+            }
+            Command::Favorites { offset, width } => {
+                self.require_login().await?;
+                if offset > 1_000_000 {
+                    return Err(AppError::invalid());
+                }
+                const LIMIT: u32 = 30;
+                let dw = width.clamp(300, 2000).to_string();
+                let result = self
+                    .request(
+                        "/bbs/app/profile/fav/folder/v2/links",
+                        vec![
+                            ("enable_new_style_collect".into(), "1".into()),
+                            ("dw".into(), dw),
+                            ("offset".into(), offset.to_string()),
+                            ("limit".into(), LIMIT.to_string()),
+                        ],
+                        None,
+                        None,
+                    )
+                    .await?;
+                let raw_len = result["links"].as_array().map(Vec::len).unwrap_or(0) as u32;
+                let posts = model::favorite_posts(&result);
+                for post in &posts {
+                    self.storage
+                        .cache(&format!("post:{}", post.id), &json!(post))?;
+                }
+                let has_more = raw_len > 0
+                    && (result["has_next"].as_str() == Some("1")
+                        || model::yes(&result["has_next"]));
+                Ok(json!({
+                    "posts": posts,
+                    "nextOffset": offset + LIMIT,
+                    "hasMore": has_more
+                }))
+            }
+            Command::Favorite {
+                id,
+                favourited,
+                folder_id,
+            } => {
+                self.require_login().await?;
+                if id == 0 {
+                    return Err(AppError::invalid());
+                }
+                if let Some(fid) = &folder_id {
+                    if fid.len() > 20 || (!fid.is_empty() && !fid.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        return Err(AppError::invalid());
+                    }
+                }
+                let user_id = model::text(&self.account.read().await["id"]);
+                let mut body = vec![
+                    (
+                        "favour_type".into(),
+                        if favourited { "1" } else { "2" }.into(),
+                    ),
+                    ("link_id".into(), id.to_string()),
+                ];
+                if !user_id.is_empty() {
+                    body.push(("userid".into(), user_id));
+                }
+                if let Some(fid) = folder_id.filter(|s| !s.is_empty()) {
+                    body.push(("folder_id".into(), fid));
+                }
+                self.request("/bbs/app/link/favour", vec![], Some(body), None)
+                    .await?;
+                if let Some(mut post) = self
+                    .storage
+                    .cached(&format!("post:{id}"), 365 * 24 * 3600)?
+                {
+                    post["favourited"] = json!(favourited);
+                    self.storage.cache(&format!("post:{id}"), &post)?;
+                }
+                Ok(json!({ "favourited": favourited }))
+            }
+            Command::History {
+                kind,
+                offset,
+                width,
+            } => {
+                self.require_login().await?;
+                if offset > 1_000_000 {
+                    return Err(AppError::invalid());
+                }
+                let kind = if kind.is_empty() { "all" } else { kind.as_str() };
+                if !["all", "link", "game", "wiki_article"].contains(&kind) {
+                    return Err(AppError::invalid());
+                }
+                const LIMIT: u32 = 30;
+                let dw = width.clamp(300, 2000).to_string();
+                let result = self
+                    .request(
+                        "/bbs/app/profile/history/visit",
+                        vec![
+                            ("dw".into(), dw),
+                            ("type".into(), kind.into()),
+                            ("offset".into(), offset.to_string()),
+                            ("limit".into(), LIMIT.to_string()),
+                        ],
+                        None,
+                        None,
+                    )
+                    .await?;
+                let raw_len = result["history_visit"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0) as u32;
+                let items = model::history_items(&result);
+                Ok(json!({
+                    "items": items,
+                    "nextOffset": offset + LIMIT,
+                    "hasMore": raw_len > 0
+                }))
             }
         }
     }
@@ -1174,7 +1532,7 @@ fn upstream_reason(value: &Value) -> String {
 fn check_status(value: &Value) -> Result<()> {
     match value["status"].as_str().unwrap_or("") {
         "ok" => Ok(()),
-        "login" => Err(AppError::new("login", "登录已失效，请重新扫码登录")),
+        "login" | "relogin" => Err(AppError::new("login", "登录已失效，请重新扫码登录")),
         "show_captcha" => Err(AppError {
             code: "show_captcha".into(),
             message: "小黑盒要求安全验证，请前往官方页面完成验证；也可以先扫码登录后重试".into(),
@@ -1429,6 +1787,10 @@ mod tests {
             "登录已失效，请重新扫码登录"
         );
         assert_eq!(
+            check_status(&json!({"status":"relogin"})).unwrap_err().code,
+            "login"
+        );
+        assert_eq!(
             check_status(&json!({"status":"lack_token"}))
                 .unwrap_err()
                 .code,
@@ -1437,5 +1799,49 @@ mod tests {
         let captcha = check_status(&json!({"status":"show_captcha"})).unwrap_err();
         assert_eq!(captcha.code, "show_captcha");
         assert!(captcha.official_url.is_some());
+    }
+    #[test]
+    fn message_commands_deserialize_and_reject_unknown_fields() {
+        assert!(serde_json::from_value::<Command>(json!({"type":"messageConversations"})).is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"messageInteractive","payload":{"tab":"comment","offset":20}})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"messageNotify","payload":{"sub_entry":"mall_dvp_sum","offset":0,"lastval":""}})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"messageChat","payload":{"to_user_id":"12345"}})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"messageStrangers","payload":{"offset":0}})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"messageDiscounts","payload":{"offset":0,"last_timestamp":""}})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"detail","payload":{"id":42,"page":1,"root_comment_id":100,"comment_id":101}})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"messageChat","payload":{"to_user_id":"12345","extra":true}})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"favorites","payload":{"offset":0,"width":604}})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"favorite","payload":{"id":123,"favourited":true}})
+        )
+        .is_ok());
+        assert!(serde_json::from_value::<Command>(
+            json!({"type":"history","payload":{"kind":"link","offset":0,"width":604}})
+        )
+        .is_ok());
     }
 }

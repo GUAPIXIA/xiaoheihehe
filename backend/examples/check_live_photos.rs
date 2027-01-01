@@ -15,7 +15,7 @@ async fn main() {
 
     let mut failures = 0usize;
     for (post_id, min_live) in [(186754739u64, 1usize), (189959786u64, 2usize)] {
-        match backend.execute(Command::Detail { id: post_id, page: 1 }).await {
+        match backend.execute(Command::Detail { id: post_id, page: 1, root_comment_id: None, comment_id: None }).await {
             Ok(detail) => {
                 let images = detail["post"]["images"]
                     .as_array()

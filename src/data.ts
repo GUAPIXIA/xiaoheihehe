@@ -8,7 +8,7 @@ export interface Post {
   id: number; userId: string; author: string; avatar: string; avatarUrl: string; color: string; time: string;
   title: string; excerpt: string; body: string[]; blocks?: BodyBlock[]; topicIds: number[]; topics: Community[];
   likes: number; comments: number; images: string[]; livePhotos?: Record<string, string>; kind?: string; followed?: boolean;
-  level: number; medalUrl: string; medalName: string; liked: boolean; createdAt: number; videoUrl: string; isCy: boolean;
+  level: number; medalUrl: string; medalName: string; liked: boolean; favourited?: boolean; createdAt: number; videoUrl: string; isCy: boolean;
   ipLocation?: string;
 }
 export interface Comment {

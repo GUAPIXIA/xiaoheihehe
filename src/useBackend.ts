@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, errorOf, type ApiError, type Cursor, type FeedPage } from './api';
+import { api, errorOf, type ApiError, type Cursor, type FavoritesPage, type FeedPage } from './api';
 import type { Post } from './data';
 
 export function useSaved<T>(key: string, initial: T) {
@@ -34,41 +34,67 @@ export function useSaved<T>(key: string, initial: T) {
   return [value, setValue, storageError, hydrated] as const;
 }
 
-export function useFeed(request: Record<string, unknown>, localIds: number[] | null) {
+export type FeedMode = 'feed' | 'favorites' | 'local';
+
+export function useFeed(request: Record<string, unknown>, localIds: number[] | null, mode: FeedMode = 'feed') {
   const [posts, setPosts] = useState<Post[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<ApiError | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const cursor = useRef<Cursor | null>(null);
+  const favOffset = useRef(0);
   const generation = useRef(0);
   const busy = useRef(false);
-  const key = JSON.stringify([request, localIds]);
+  const effectiveRequest = mode === 'favorites' ? { width: request.width, refresh: request.refresh } : request;
+  const key = JSON.stringify([mode, effectiveRequest, mode === 'local' ? localIds : null]);
   useEffect(() => {
     const current = ++generation.current;
     const controller = new AbortController();
-    setPosts([]); setError(null); setLoading(true); setHasMore(false); cursor.current = null; busy.current = true;
+    setPosts([]); setError(null); setLoading(true); setHasMore(false); cursor.current = null; favOffset.current = 0; busy.current = true;
     const timer = setTimeout(() => {
-      const call = localIds ? api<Post[]>('localPosts', { ids: localIds }, controller.signal) : api<FeedPage>('feed', request, controller.signal);
-      void call.then(result => {
+      if (mode === 'local') {
+        void api<Post[]>('localPosts', { ids: localIds ?? [] }, controller.signal).then(result => {
+          if (current === generation.current) setPosts(Array.isArray(result) ? result : []);
+        }).catch(error => { if (current === generation.current && !controller.signal.aborted) setError(errorOf(error)); })
+          .finally(() => { if (current === generation.current) { setLoading(false); busy.current = false; } });
+        return;
+      }
+      if (mode === 'favorites') {
+        void api<FavoritesPage>('favorites', { offset: 0, width: Number(request.width) || 604 }, controller.signal).then(result => {
+          if (current !== generation.current) return;
+          setPosts(result.posts); favOffset.current = result.nextOffset; setHasMore(result.hasMore);
+        }).catch(error => { if (current === generation.current && !controller.signal.aborted) setError(errorOf(error)); })
+          .finally(() => { if (current === generation.current) { setLoading(false); busy.current = false; } });
+        return;
+      }
+      void api<FeedPage>('feed', request, controller.signal).then(result => {
         if (current !== generation.current) return;
-        if (Array.isArray(result)) setPosts(result);
-        else { setPosts(result.posts); cursor.current = result.cursor; setHasMore(result.hasMore); }
+        setPosts(result.posts); cursor.current = result.cursor; setHasMore(result.hasMore);
       }).catch(error => { if (current === generation.current && !controller.signal.aborted) setError(errorOf(error)); })
         .finally(() => { if (current === generation.current) { setLoading(false); busy.current = false; } });
-    }, request.query ? 450 : 0);
+    }, mode === 'feed' && request.query ? 450 : 0);
     return () => { clearTimeout(timer); controller.abort(); };
     // The serialized key includes every field; avoid restarting for object identity changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, refresh]);
   const loadMore = async () => {
-    if (busy.current || !hasMore || !cursor.current) return;
+    if (busy.current || !hasMore) return;
+    if (mode === 'local') return;
+    if (mode === 'feed' && !cursor.current) return;
     const current = generation.current; busy.current = true; setLoading(true); setError(null);
     try {
-      const result = await api<FeedPage>('feed', { ...request, cursor: cursor.current });
-      if (current !== generation.current) return;
-      setPosts(previous => [...previous, ...result.posts.filter(p => !previous.some(old => old.id === p.id))]);
-      cursor.current = result.cursor; setHasMore(result.hasMore);
+      if (mode === 'favorites') {
+        const result = await api<FavoritesPage>('favorites', { offset: favOffset.current, width: Number(request.width) || 604 });
+        if (current !== generation.current) return;
+        setPosts(previous => [...previous, ...result.posts.filter(p => !previous.some(old => old.id === p.id))]);
+        favOffset.current = result.nextOffset; setHasMore(result.hasMore);
+      } else {
+        const result = await api<FeedPage>('feed', { ...request, cursor: cursor.current });
+        if (current !== generation.current) return;
+        setPosts(previous => [...previous, ...result.posts.filter(p => !previous.some(old => old.id === p.id))]);
+        cursor.current = result.cursor; setHasMore(result.hasMore);
+      }
     } catch (error) { if (current === generation.current) setError(errorOf(error)); }
     finally { if (current === generation.current) { setLoading(false); busy.current = false; } }
   };

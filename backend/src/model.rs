@@ -174,6 +174,8 @@ pub struct Post {
     pub medal_url: String,
     pub medal_name: String,
     pub liked: bool,
+    #[serde(default)]
+    pub favourited: bool,
     pub followed: bool,
     pub created_at: u64,
     pub kind: String,
@@ -639,6 +641,7 @@ pub fn post(v: &Value) -> Option<Post> {
         medal_url: image_url(&medal["img_url"]),
         medal_name: text(&medal["name"]),
         liked: yes(&v["is_award_link"]),
+        favourited: yes(&v["is_favour"]),
         followed: yes(&user["is_follow"]),
         created_at,
         kind: match number(&v["link_tag"]) {
@@ -878,9 +881,161 @@ pub fn comments(result: &Value) -> Vec<Comment> {
     .unwrap_or_default()
 }
 
+pub fn favorite_posts(result: &Value) -> Vec<Post> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in result["links"].as_array().into_iter().flatten() {
+        if yes(&item["is_deleted"]) {
+            continue;
+        }
+        let target = if item["link"].is_object() {
+            &item["link"]
+        } else {
+            item
+        };
+        if let Some(mut p) = post(target) {
+            p.favourited = true;
+            if seen.insert(p.id) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryItem {
+    pub key: String,
+    pub id: String,
+    pub kind: String,
+    pub timestamp: u64,
+    pub title: String,
+    pub image: String,
+    pub extra_tag: String,
+    pub link_id: Option<u64>,
+    pub official_url: String,
+}
+
+fn timestamp_sec(v: &Value) -> u64 {
+    number(v).max(
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f as u64)
+            .unwrap_or(0),
+    )
+}
+
+pub fn history_items(result: &Value) -> Vec<HistoryItem> {
+    result["history_visit"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    let kind = text(&item["type"]);
+                    let content = &item["content"];
+                    let ts = timestamp_sec(&item["timestamp"]);
+                    let raw_id = first(item, &["id", "linkid"]);
+                    let title = if kind == "game" {
+                        plain_text(&first(content, &["name", "title"]))
+                    } else {
+                        plain_text(&first(content, &["title", "name"]))
+                    };
+                    if title.is_empty() && raw_id.is_empty() {
+                        return None;
+                    }
+                    let link_id = if kind == "link" {
+                        let lid = number(&content["linkid"]).max(number(&content["link_id"]));
+                        (lid > 0).then_some(lid)
+                    } else {
+                        None
+                    };
+                    let official_url = if kind == "game" {
+                        let appid = first(content, &["steam_appid", "appid"]);
+                        if !appid.is_empty() {
+                            let platform = if text(&content["game_type"]) == "pc" {
+                                "pc"
+                            } else {
+                                "console"
+                            };
+                            format!("https://xiaoheihe.cn/app/topic/game/{platform}/{appid}")
+                        } else {
+                            String::new()
+                        }
+                    } else if let Some(lid) = link_id {
+                        format!("https://xiaoheihe.cn/app/bbs/link/{lid}")
+                    } else {
+                        let raw_url = first(content, &["url", "share_url", "protocol"]);
+                        if raw_url.starts_with("https://xiaoheihe.cn/")
+                            || raw_url.starts_with("https://www.xiaoheihe.cn/")
+                        {
+                            raw_url
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let id = if raw_id.is_empty() {
+                        format!("{ts}-{idx}")
+                    } else {
+                        raw_id
+                    };
+                    let key = format!("{kind}-{id}-{ts}");
+                    Some(HistoryItem {
+                        key,
+                        id,
+                        kind,
+                        timestamp: ts,
+                        title,
+                        image: image_url(&content["image"]),
+                        extra_tag: if text(&item["type"]) == "game" {
+                            String::new()
+                        } else {
+                            plain_text(&text(&content["extra_tag"]))
+                        },
+                        link_id,
+                        official_url,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn favorite_posts_skip_deleted_and_mark_favourited() {
+        let raw = serde_json::json!({
+            "links": [
+                {"is_deleted": 1, "link": {"linkid": 10, "title": "已删", "user": {"userid": 1, "username": "甲"}}},
+                {"is_deleted": 0, "link": {"linkid": 20, "title": "有效收藏", "is_favour": 0, "user": {"userid": 2, "username": "乙"}}}
+            ]
+        });
+        let favs = favorite_posts(&raw);
+        assert_eq!(favs.len(), 1);
+        assert_eq!(favs[0].id, 20);
+        assert!(favs[0].favourited);
+    }
+    #[test]
+    fn history_items_normalize_links_games_and_float_timestamps() {
+        let raw = serde_json::json!({
+            "history_visit": [
+                {"id": 201526990, "type": "link", "timestamp": 1798793070.0, "content": {"linkid": 201526990, "title": "布鲁day3", "extra_tag": "校园生活", "image": "https://img.example.com/a.jpg"}},
+                {"id": 3404260, "type": "game", "timestamp": 1798700000, "content": {"steam_appid": 3404260, "game_type": "pc", "name": "亡命迪斯科", "image": "https://img.example.com/g.jpg"}}
+            ]
+        });
+        let items = history_items(&raw);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].link_id, Some(201526990));
+        assert_eq!(items[0].timestamp, 1798793070);
+        assert_eq!(items[0].extra_tag, "校园生活");
+        assert_eq!(items[1].link_id, None);
+        assert_eq!(items[1].title, "亡命迪斯科");
+        assert_eq!(items[1].official_url, "https://xiaoheihe.cn/app/topic/game/pc/3404260");
+    }
     #[test]
     fn community_icons_prefer_web_logos_and_complete_duplicate_nodes() {
         let raw = serde_json::json!([

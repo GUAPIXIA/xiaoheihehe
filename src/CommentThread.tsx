@@ -35,7 +35,7 @@ function CommentImages({ comment, onImage }: { comment: Comment; onImage: (c: Co
     {images.map((src, index) => <CommentImage key={src} src={src} alt={`${comment.author} 的评论图片 ${index + 1}`} label={`查看 ${comment.author} 的评论图片 ${index + 1}`} live={hasLivePhoto(src, comment.livePhotos)} onOpen={source => onImage(comment, index, source)} />)}
   </div>;
 }
-export function CommentThread({ comment, onReply, onProfile, onLogin, onImage, onLike, popping = false }: { comment: Comment; onReply: (c: Comment) => void; onProfile: (c: Comment) => void; onLogin: () => void; onImage: (c: Comment, index: number, source: HTMLElement | null) => void; onLike: (c: Comment) => void; popping?: boolean }) {
+export function CommentThread({ comment, onReply, onProfile, onLogin, onImage, onLike, popping = false, highlightId }: { comment: Comment; onReply: (c: Comment) => void; onProfile: (c: Comment) => void; onLogin: () => void; onImage: (c: Comment, index: number, source: HTMLElement | null) => void; onLike: (c: Comment) => void; popping?: boolean; highlightId?: number }) {
   const [replies, setReplies] = useState(comment.replies ?? []);
   const [expanded, setExpanded] = useState(false);
   const [hasMore, setHasMore] = useState(!!comment.hasMoreReplies);
@@ -69,11 +69,11 @@ export function CommentThread({ comment, onReply, onProfile, onLogin, onImage, o
     finally { if (!controller.signal.aborted) { request.current = null; setLoading(false); } }
   };
   const author = (c: Comment, pinned = false) => <strong className="comment-author"><button className="comment-profile-link" onClick={() => onProfile(c)} aria-label={`查看 ${c.author} 的主页`}>{c.author}</button>{c.isAuthor && <span className="comment-author-tag">作者</span>}<Badges post={c} />{pinned && <span className="comment-pin" title="置顶评论"><Pin size={9} strokeWidth={2.2} aria-hidden="true" /><span>置顶</span></span>}</strong>;
-  return <div className={`comment ${comment.pinned ? 'pinned-comment' : ''}`}>
+  return <div className={`comment ${comment.pinned ? 'pinned-comment' : ''} ${highlightId && comment.id === highlightId ? 'comment-highlighted' : ''}`}>
     <button className="avatar small-avatar" aria-label={`查看 ${comment.author} 的主页头像`} onClick={() => onProfile(comment)}>{comment.avatarUrl ? <img src={comment.avatarUrl} alt="" referrerPolicy="no-referrer" /> : comment.avatar}</button>
     <div className="comment-content">{author(comment, comment.pinned)}<p><RichText text={comment.text} /></p><CommentImages comment={comment} onImage={onImage} /><small>{postTime(comment)}{comment.ipLocation?.trim() && <><span className="meta-dot">·</span><span className="ip-location">{comment.ipLocation}</span></>}<button onClick={() => onReply(comment)}>回复</button></small>
       {(replies.length > 0 || comment.replyCount > 0 || hasMore) && <div className="comment-replies">
-        {(expanded ? replies : replies.slice(0, 2)).map(c => <div className="sub-comment" key={c.id}>
+        {(expanded ? replies : replies.slice(0, 2)).map(c => <div className={`sub-comment ${highlightId && c.id === highlightId ? 'comment-highlighted' : ''}`} key={c.id}>
           {author(c)}{c.replyTo && <span className="reply-to"> 回复 {c.replyTo}</span>}<p><RichText text={c.text} /></p><CommentImages comment={c} onImage={onImage} />
           <small>{postTime(c)}{c.ipLocation?.trim() && <><span className="meta-dot">·</span><span className="ip-location">{c.ipLocation}</span></>}<button onClick={() => onReply(c)}>回复</button></small>
         </div>)}

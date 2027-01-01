@@ -15,7 +15,7 @@ async fn main() {
         .and_then(Value::as_u64)
         .expect("open a post first");
     let detail = backend
-        .execute(Command::Detail { id, page: 1 })
+        .execute(Command::Detail { id, page: 1, root_comment_id: None, comment_id: None })
         .await
         .expect("detail unavailable");
     let user = detail["post"]["userId"]

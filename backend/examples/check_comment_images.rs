@@ -40,7 +40,7 @@ async fn main() {
     let signed_in = !bootstrap["account"].is_null();
     println!("signed_in={signed_in}");
 
-    let detail = match backend.execute(Command::Detail { id: POST_ID, page: 1 }).await {
+    let detail = match backend.execute(Command::Detail { id: POST_ID, page: 1, root_comment_id: None, comment_id: None }).await {
         Ok(detail) => detail,
         Err(error) => {
             println!(

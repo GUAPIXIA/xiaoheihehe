@@ -14,7 +14,7 @@ async fn main() {
         .expect("bootstrap failed");
     println!("signed_in={}", !bootstrap["account"].is_null());
 
-    match backend.execute(Command::Detail { id: POST_ID, page: 1 }).await {
+    match backend.execute(Command::Detail { id: POST_ID, page: 1, root_comment_id: None, comment_id: None }).await {
         Ok(detail) => {
             let post = &detail["post"];
             let body = post["body"].as_array().cloned().unwrap_or_default();

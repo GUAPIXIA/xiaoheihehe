@@ -35,7 +35,7 @@ export function AboutPanel({ dataDirectory, notify }: { dataDirectory: string; n
         <small>下载后运行安装包完成更新</small>
       </> : <p>当前已是最新版本（{update.currentVersion}）</p>}</div>}
     </div>
-    <p className="about-description">浏览、交流，发现喜欢的游戏。<br />已接入真实社区，支持扫码登录。收藏保存在本机。</p>
+    <p className="about-description">浏览、交流，发现喜欢的游戏。<br />已接入真实社区，支持扫码登录与云端消息、收藏、浏览历史同步。</p>
     <div className="about-links">{links.map(link => <a key={link.url} className="about-link" href={link.url} target="_blank" rel="noopener noreferrer" onClick={event => { event.preventDefault(); open(link.url); }}>
       <span><strong>{link.label}</strong><small>{link.address}</small></span>
       <ExternalLink size={14} />

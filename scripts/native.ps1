@@ -1,5 +1,5 @@
 param(
-  [ValidateSet('Test','DesktopTest','Backend','Desktop','Build','Check','AvatarCheck','ContentCheck','UserHomeCheck','EmojiCheck','CommunityIconCheck','CommentImageCheck')][string]$Mode = 'Test',
+  [ValidateSet('Test','DesktopTest','Backend','Desktop','Build','Check','AvatarCheck','ContentCheck','UserHomeCheck','EmojiCheck','CommunityIconCheck','CommentImageCheck','MessagesCheck')][string]$Mode = 'Test',
   [string]$ConfigPath,
   [switch]$CheckOnly
 )
@@ -33,6 +33,7 @@ switch ($Mode) {
   'EmojiCheck' { & cargo run -p heybox-backend --example check_emojis }
   'CommunityIconCheck' { & cargo run -p heybox-backend --example check_community_icons }
   'CommentImageCheck' { & cargo run -p heybox-backend --example check_comment_images }
+  'MessagesCheck' { & cargo run -p heybox-backend --example check_messages }
   'Desktop' {
     if ($ConfigPath) { & npm exec -- tauri dev --config $ConfigPath }
     else { & npm exec -- tauri dev }

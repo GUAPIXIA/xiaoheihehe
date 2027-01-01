@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, ArrowUpToLine, Bookmark, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp, Home, Maximize2, MessageCircle, Minus, Moon, MoreHorizontal, PanelTop, PencilLine, Pin, PinOff, RefreshCw, Search, Settings, SlidersHorizontal, Smile, Sun, TextSearch, ThumbsUp, User, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpToLine, Bell, Bookmark, Check, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp, Home, Maximize2, MessageCircle, Minus, Moon, MoreHorizontal, PanelTop, PencilLine, Pin, PinOff, RefreshCw, Search, Settings, SlidersHorizontal, Smile, Sun, TextSearch, ThumbsUp, User, X } from 'lucide-react';
 import { type Community, type Comment, type Post } from './data';
 import { api, desktop, errorOf, getCommunities, openOfficial, resizeWindow, setWindowAlwaysOnTop, windowAction, type Account, type ApiError, type Bootstrap, type Detail, type ResizeEdge } from './api';
-import { useSaved, useFeed } from './useBackend';
+import { useSaved, useFeed, type FeedMode } from './useBackend';
 import { Avatar, Badges, CommunityIcon, ErrorNotice, LoginPanel, postTime } from './Online';
 import { fillHomeCommunities, mergeCommunities } from './community';
 import { CommentThread, commentImages } from './CommentThread';
 import { UserHome } from './UserHome';
+import { MessagesPage, type MessagePostTarget } from './MessagesPage';
+import { CloudHistory } from './CloudHistory';
 import { EmojiPicker, RichText } from './Emoji';
 import { matchesShortcut, resolveKeybindings, shortcutLabel, ShortcutsEditor } from './Shortcuts';
 import { HomeCommunitiesEditor } from './HomeCommunitiesEditor';
@@ -20,7 +22,7 @@ import { hasLivePhoto, isLivePhotoHint, LiveBadge, liveUrlOf } from './livePhoto
 import { FeedSkeleton, CommentsSkeleton } from './Skeletons';
 import { hasViewTransition, motionAllowed, pinTransitionName, settleImage, transitionRunning, useDelayedFlag, usePresence, viewTransition } from './motion';
 
-type Page = '首页' | '我的收藏' | '浏览记录';
+type Page = '首页' | '消息' | '我的收藏' | '浏览记录';
 type ViewerImage = { images: string[]; livePhotos?: Record<string, string>; liveLoading?: boolean; index: number; title: string; heading: string; postId?: number; source: 'post' | 'comment' };
 
 function Modal({ title, subtitle, children, onClose, wide = false, className = '', closing = false, variant = 'default', morphing = false }: { title: string; subtitle?: string; children: ReactNode; onClose: () => void; wide?: boolean; className?: string; closing?: boolean; variant?: 'default' | 'image'; morphing?: boolean }) {
@@ -193,6 +195,12 @@ export default function App() {
     if (!images.length) return;
     showImage({ images, livePhotos: comment.livePhotos, index: Math.max(0, Math.min(index, images.length - 1)), title: comment.author, heading: `${comment.author} 的评论图片`, source: 'comment' }, source);
   };
+  const openSingleImage = (url: string, title: string, source: HTMLElement | null = null) => {
+    viewerDetailController.current?.abort();
+    viewerDetailController.current = null;
+    if (!url) return;
+    showImage({ images: [url], index: 0, title, heading: `${title} 的图片`, source: 'comment' }, source);
+  };
   const changeViewedImage = (index: number) => {
     setImage(previous => previous ? { ...previous, index } : null);
     // Only the post's own photo gallery syncs galleryIndex; comment images never touch it.
@@ -207,6 +215,9 @@ export default function App() {
   const [replyTarget, setReplyTarget] = useState<Comment | null>(null);
   const [sending, setSending] = useState(false);
   const [pendingLike, setPendingLike] = useState<number | null>(null);
+  const [favoriteOverrides, setFavoriteOverrides] = useState<Record<number, boolean>>({});
+  const pendingFavorite = useRef(new Set<number>());
+  useEffect(() => { setFavoriteOverrides({}); }, [account?.id]);
   const [pop, setPop] = useState<{ kind: 'like' | 'save' | 'comment'; id: number } | null>(null);
   const popTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const popNow = (kind: 'like' | 'save' | 'comment', id: number) => {
@@ -285,11 +296,16 @@ export default function App() {
       noticeExitTimer.current = setTimeout(() => { setNotice(''); setNoticeClosing(false); }, motion ? 160 : 0);
     }, 3000);
   };
-  const localIds = page === '我的收藏' ? bookmarks : page === '浏览记录' ? history : null;
-  const feed = useFeed({ filter, topic: activeCommunity, query: search, tab, width: 604, refresh: onlineRefresh }, localIds);
+  const useCloudHistory = page === '浏览记录' && !!account;
+  const feedMode: FeedMode = page === '我的收藏' ? (account ? 'favorites' : 'local') : page === '浏览记录' ? (account ? 'feed' : 'local') : 'feed';
+  const localIds = feedMode === 'local' ? (page === '我的收藏' ? bookmarks : history) : null;
+  const feed = useFeed({ filter, topic: activeCommunity, query: search, tab, width: 604, refresh: onlineRefresh }, localIds, feedMode);
+  useEffect(() => {
+    if (feedMode === 'favorites' && feed.error?.code === 'login') setAccount(null);
+  }, [feedMode, feed.error]);
   const posts = feed.posts;
   const feedSkeleton = useDelayedFlag(feed.loading && !posts.length, 120);
-  const listContext = JSON.stringify([page, tab, activeCommunity, search, filter, page === '首页' ? blockedKeywords : [], onlineRefresh]);
+  const listContext = JSON.stringify([page, feedMode, tab, activeCommunity, search, filter, page === '首页' ? blockedKeywords : [], onlineRefresh]);
   const listScroll = useRef<{ context: string; top: number } | null>(null);
   const scrollView = useRef<{ context: string; postId?: number }>({ context: listContext });
   const restoringList = useRef(false);
@@ -317,7 +333,8 @@ export default function App() {
   loadMoreRef.current = feed.loadMore;
 
   useEffect(() => {
-    if (page !== '首页' || selected || modal || image || profile || closed || minimized || feed.loading || feed.error || !feed.hasMore) return;
+    const infinitePage = page === '首页' || (page === '我的收藏' && !!account);
+    if (!infinitePage || selected || modal || image || profile || closed || minimized || feed.loading || feed.error || !feed.hasMore) return;
     const root = contentRef.current, target = feedEndRef.current;
     if (!root || !target) return;
     const observer = new IntersectionObserver(entries => {
@@ -325,7 +342,7 @@ export default function App() {
     }, { root, rootMargin: '0px 0px 240px 0px' });
     observer.observe(target);
     return () => observer.disconnect();
-  }, [page, selected?.id, modal, image, profile, closed, minimized, feed.loading, feed.error, feed.hasMore]);
+  }, [page, account?.id, selected?.id, modal, image, profile, closed, minimized, feed.loading, feed.error, feed.hasMore]);
 
   const refreshRecommendations = () => {
     listScroll.current = null; restoringList.current = false;
@@ -369,6 +386,7 @@ export default function App() {
     setSelected(previous => previous?.id === post.id ? post : previous);
     setImage(previous => previous?.source === 'post' && previous.postId === post.id ? { ...previous, livePhotos: { ...previous.livePhotos, ...post.livePhotos }, liveLoading: false } : previous);
   };
+  const detailLocate = useRef<{ rootCommentId?: number; commentId?: number } | null>(null);
   const requestDetail = async (id: number, pageNumber = 1) => {
     if (detailRequest.current !== id) return;
     if (pageNumber > 1 && detailController.current) return;
@@ -376,7 +394,13 @@ export default function App() {
     const controller = new AbortController(); detailController.current = controller;
     setDetailLoading(true); setDetailError(null);
     try {
-      const result = await api<Detail>('detail', { id, page: pageNumber }, controller.signal);
+      const locate = pageNumber === 1 ? detailLocate.current : null;
+      const result = await api<Detail>('detail', {
+        id,
+        page: pageNumber,
+        ...(locate?.rootCommentId ? { root_comment_id: locate.rootCommentId } : {}),
+        ...(locate?.commentId ? { comment_id: locate.commentId } : {}),
+      }, controller.signal);
       if (detailRequest.current !== id || controller.signal.aborted || detailController.current !== controller) return;
       if (result.post) updatePost({ ...result.post, isCy: result.isCy || result.post.isCy });
       setComments(previous => {
@@ -471,6 +495,48 @@ export default function App() {
     catch (error) { notify(errorOf(error).message); if (errorOf(error).code === 'login') { setAccount(null); setModal('user'); } }
     finally { setPendingLike(null); }
   };
+  const isSaved = (post: Post) => {
+    if (account) return post.id in favoriteOverrides ? favoriteOverrides[post.id] : !!post.favourited;
+    return bookmarks.includes(post.id);
+  };
+  const toggleFavorite = async (post: Post) => {
+    if (!account) {
+      const saving = !bookmarks.includes(post.id);
+      toggle(post.id, bookmarks, setBookmarks);
+      if (saving) popNow('save', post.id);
+      notify(saving ? '已保存到本地收藏' : '已取消本地收藏');
+      return;
+    }
+    if (pendingFavorite.current.has(post.id)) return;
+    const previousSaved = isSaved(post);
+    const saving = !previousSaved;
+    const hadOverride = post.id in favoriteOverrides;
+    const previousOverride = favoriteOverrides[post.id];
+    const previousList = page === '我的收藏' && !saving ? feed.posts : null;
+    pendingFavorite.current.add(post.id);
+    setFavoriteOverrides(prev => ({ ...prev, [post.id]: saving }));
+    updatePost({ ...post, favourited: saving });
+    if (saving) popNow('save', post.id);
+    if (previousList) feed.setPosts(prev => prev.filter(p => p.id !== post.id));
+    try {
+      await api('favorite', { id: post.id, favourited: saving });
+      setBookmarks(prev => saving ? (prev.includes(post.id) ? prev : [post.id, ...prev]) : prev.filter(id => id !== post.id));
+      notify(saving ? '已同步收藏到小黑盒' : '已取消小黑盒收藏');
+    } catch (error) {
+      setFavoriteOverrides(prev => {
+        const next = { ...prev };
+        if (hadOverride) next[post.id] = previousOverride;
+        else delete next[post.id];
+        return next;
+      });
+      updatePost({ ...post, favourited: previousSaved });
+      if (previousList) feed.setPosts(previousList);
+      notify(errorOf(error).message);
+      if (errorOf(error).code === 'login') { setAccount(null); setModal('user'); }
+    } finally {
+      pendingFavorite.current.delete(post.id);
+    }
+  };
   const likeComment = async (comment: Comment) => {
     if (!account) { setModal('user'); return; }
     if (pendingCommentLike.current.has(comment.id)) return;
@@ -525,6 +591,7 @@ export default function App() {
     motion && !!post && post.kind === '图文' && post.images.length > 0;
   const leavePost = () => {
     const post = selected;
+    detailLocate.current = null;
     const update = () => {
       setSelected(null);
       if (postOriginProfile.current) { setProfile(postOriginProfile.current); postOriginProfile.current = null; }
@@ -623,8 +690,25 @@ export default function App() {
   const theme = prefs.theme === 'system' ? (systemDark ? 'dark' : 'light') : prefs.theme;
   const toggle = (id: number, items: number[], update: (items: number[]) => void) => update(items.includes(id) ? items.filter(item => item !== id) : [...items, id]);
   const openFilter = () => { setSettingsTab('屏蔽社区'); setModal('settings'); };
+  const previousPage = useRef<Exclude<Page, '消息'>>('首页');
   const goPage = (next: Page) => {
+    if (next !== '消息') previousPage.current = next;
+    else if (page !== '消息') previousPage.current = page;
     const update = () => { setPage(next); setSelected(null); setActiveCommunity(null); setMenu(false); setSearch(''); };
+    if (!motion) { update(); return; }
+    viewTransition(true, update);
+  };
+  const toggleMessages = () => {
+    if (page === '消息') {
+      if (selected) { leavePost(); return; }
+      const back = previousPage.current;
+      const update = () => { setPage(back); setMenu(false); };
+      if (!motion) { update(); return; }
+      viewTransition(true, update);
+      return;
+    }
+    previousPage.current = page;
+    const update = () => { setPage('消息'); setSelected(null); setMenu(false); };
     if (!motion) { update(); return; }
     viewTransition(true, update);
   };
@@ -650,6 +734,38 @@ export default function App() {
       cleanup: () => cleanup(),
     });
   };
+  const openPostFromMessage = (target: MessagePostTarget) => {
+    if (!target.linkId) return;
+    detailLocate.current = target.rootCommentId || target.commentId
+      ? { rootCommentId: target.rootCommentId, commentId: target.commentId }
+      : null;
+    const existing = posts.find(p => p.id === target.linkId);
+    const post: Post = existing ?? {
+      id: target.linkId,
+      userId: '',
+      author: target.author || '',
+      avatar: (target.author || '盒').slice(0, 1),
+      avatarUrl: '',
+      color: '#5c6c85',
+      time: '',
+      title: target.title || target.excerpt || '正在读取帖子…',
+      excerpt: target.excerpt || '',
+      body: [],
+      topicIds: [],
+      topics: [],
+      likes: 0,
+      comments: 0,
+      images: target.image ? [target.image] : [],
+      level: 0,
+      medalUrl: '',
+      medalName: '',
+      liked: false,
+      createdAt: 0,
+      videoUrl: '',
+      isCy: false,
+    };
+    openPost(post);
+  };
   // The comment button next to like replies to the post itself: clear any reply target, open the post
   // if needed, then reveal + focus the composer once it is rendered (effect-driven, no timers).
   const focusReplyBox = () => { composerTriggerRef.current = document.activeElement as HTMLElement | null; replyFocusPending.current = true; setReplyFocusTick(tick => tick + 1); };
@@ -660,8 +776,8 @@ export default function App() {
   };
   const visiblePosts = useMemo(() => {
     let result = posts.filter(post => {
-      if (page === '我的收藏' && !bookmarks.includes(post.id)) return false;
-      if (page === '浏览记录' && !history.includes(post.id)) return false;
+      if (page === '我的收藏' && !account && !bookmarks.includes(post.id)) return false;
+      if (page === '浏览记录' && !account && !history.includes(post.id)) return false;
       if (page === '首页') {
         if (activeCommunity && !post.topicIds.includes(activeCommunity)) return false;
         if (post.topicIds.some(id => filter.excluded.includes(id))) return false;
@@ -671,9 +787,9 @@ export default function App() {
       const text = `${post.title} ${post.excerpt} ${post.author} ${post.topicIds.map(id => communities.find(c => c.id === id)?.name).join(' ')}`;
       return page === '首页' || text.toLowerCase().includes(search.trim().toLowerCase());
     });
-    if (page === '浏览记录') result = [...result].sort((a, b) => history.indexOf(a.id) - history.indexOf(b.id));
+    if (page === '浏览记录' && !account) result = [...result].sort((a, b) => history.indexOf(a.id) - history.indexOf(b.id));
     return result;
-  }, [posts, communities, page, bookmarks, history, activeCommunity, tab, filter, search, keywordMatches]);
+  }, [posts, communities, page, account?.id, bookmarks, history, activeCommunity, tab, filter, search, keywordMatches]);
 
   const scale = prefs.zoom / 100;
   const baseWidth = windowWidth;
@@ -736,7 +852,7 @@ export default function App() {
   const actions = (post: Post) => <div className="post-actions">
     <button disabled={pendingLike === post.id} className={post.liked ? 'is-liked' : ''} aria-label={`${post.liked ? '取消点赞' : '点赞'} ${post.title}`} onClick={() => void likePost(post)}><ThumbsUp size={15} className={pop?.kind === 'like' && pop.id === post.id ? 'is-popping' : ''} /><span key={post.likes} className="count">{post.likes}</span></button>
     <button onClick={() => replyToPost(post)} aria-label={`回复 ${post.title}`}><MessageCircle size={16} /><span className="count">{post.comments}</span></button>
-    <button className={bookmarks.includes(post.id) ? 'is-saved' : ''} aria-label={`${bookmarks.includes(post.id) ? '取消收藏' : '收藏'} ${post.title}`} aria-pressed={bookmarks.includes(post.id)} onClick={() => { const saving = !bookmarks.includes(post.id); toggle(post.id, bookmarks, setBookmarks); if (saving) popNow('save', post.id); notify(saving ? '已保存到本地收藏' : '已取消本地收藏'); }}><Bookmark size={15} className={pop?.kind === 'save' && pop.id === post.id ? 'is-popping' : ''} /></button>
+    <button className={isSaved(post) ? 'is-saved' : ''} aria-label={`${isSaved(post) ? '取消收藏' : '收藏'} ${post.title}`} aria-pressed={isSaved(post)} onClick={() => void toggleFavorite(post)}><Bookmark size={15} className={pop?.kind === 'save' && pop.id === post.id ? 'is-popping' : ''} /></button>
     <button className="post-more" aria-label={`更多操作 ${post.title}`} onClick={openFilter}><MoreHorizontal size={18} /></button>
   </div>;
   const renderPostBody = (post: Post) => {
@@ -803,14 +919,27 @@ export default function App() {
           void windowAction('drag').catch(error => notify(errorOf(error).message));
         }}>
           <div className="page-menu-wrap">{selected ? <button className="page-menu page-back" onClick={() => { setMenu(false); leavePost(); }} aria-label="返回"><ArrowLeft size={17} /><span>返回</span></button> : <button className={`page-menu ${menu ? 'active' : ''}`} onClick={() => setMenu(!menu)} aria-expanded={menu} aria-label="切换页面"><span>{page}</span><ChevronDown size={15} /></button>}
-            {!selected && (menu || menuPresence.mounted) && <><button className={`menu-dismiss ${menuPresence.closing ? 'is-closing' : ''}`} tabIndex={-1} aria-label="收起菜单" onClick={() => setMenu(false)} /><nav className={`page-dropdown ${menuPresence.closing ? 'is-closing' : ''}`}>{([{ name: '首页', icon: Home }, { name: '我的收藏', icon: Bookmark }, { name: '浏览记录', icon: PanelTop }] as const).map(item => <button key={item.name} className={page === item.name ? 'selected' : ''} onClick={() => goPage(item.name)}><item.icon size={16} />{item.name}{page === item.name && <Check size={14} />}</button>)}</nav></>}
+            {!selected && (menu || menuPresence.mounted) && <><button className={`menu-dismiss ${menuPresence.closing ? 'is-closing' : ''}`} tabIndex={-1} aria-label="收起菜单" onClick={() => setMenu(false)} /><nav className={`page-dropdown ${menuPresence.closing ? 'is-closing' : ''}`}>{([{ name: '首页', icon: Home }, { name: '消息', icon: Bell }, { name: '我的收藏', icon: Bookmark }, { name: '浏览记录', icon: PanelTop }] as const).map(item => <button key={item.name} className={page === item.name ? 'selected' : ''} onClick={() => goPage(item.name)}><item.icon size={16} />{item.name}{page === item.name && <Check size={14} />}</button>)}</nav></>}
           </div>
-          <div className="titlebar-search"><Search size={14} /><input ref={searchRef} aria-label="搜索帖子或社区" placeholder="搜索帖子、社区" value={search} onChange={e => { setSearch(e.target.value); setSelected(null); }} />{search ? <button aria-label="清空搜索" onClick={() => setSearch('')}><X size={13} /></button> : <kbd>{prefs.shortcuts ? shortcutLabel(keybindings.search) : ''}</kbd>}</div>
-          <div className="titlebar-right"><button className="icon-button" title="设置" aria-label="设置" onClick={() => setModal('settings')}><Settings size={18} /></button><button className="icon-button" title="用户" aria-label="用户" onClick={() => setModal('user')}>{account?.avatarUrl ? <img className="titlebar-avatar" src={account.avatarUrl} alt="当前用户头像" referrerPolicy="no-referrer" /> : <User size={18} />}</button><span className="titlebar-divider" /><button className={`window-control pin-control ${alwaysOnTop ? 'is-pinned' : ''}`} title={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-label={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-pressed={alwaysOnTop} disabled={pinPending} onClick={() => void toggleWindowPin()}>{alwaysOnTop ? <PinOff size={16} /> : <Pin size={16} />}</button><button className="window-control" title="最小化" aria-label="最小化" onClick={() => desktop ? void windowAction('minimize').catch(error => notify(errorOf(error).message)) : setMinimized(true)}><Minus size={17} /></button><button className="window-control" title={maximized ? '还原窗口' : '最大化'} aria-label={maximized ? '还原窗口' : '最大化'} onClick={async () => { try { const nextMaximized = !maximized; clearTimeout(dragResizeTimer.current); pendingWidth.current = undefined; pendingHeight.current = undefined; programmaticResizeUntil.current = performance.now() + 800; if (desktop) await windowAction('maximize'); setMaximized(nextMaximized); if (desktop && !nextMaximized && pendingScaleOnRestore.current) { pendingScaleOnRestore.current = false; void windowAction('scale', prefs.zoom, showSidebar, windowHeight, windowWidth).catch(error => notify(errorOf(error).message)); } } catch (error) { notify(errorOf(error).message); } }}><Maximize2 size={13} /></button><button className="window-control close-control" title="关闭" aria-label="关闭窗口" onClick={() => desktop ? void closeWindow() : prefs.exit === 'tray' ? setMinimized(true) : setClosed(true)}><X size={18} /></button></div>
+          <div className="titlebar-search"><Search size={14} /><input ref={searchRef} aria-label="搜索帖子或社区" placeholder="搜索帖子、社区" value={search} onChange={e => { setSearch(e.target.value); setSelected(null); if (page === '消息') setPage('首页'); }} />{search ? <button aria-label="清空搜索" onClick={() => setSearch('')}><X size={13} /></button> : <kbd>{prefs.shortcuts ? shortcutLabel(keybindings.search) : ''}</kbd>}</div>
+          <div className="titlebar-right"><button className={`icon-button ${page === '消息' && !selected ? 'is-active' : ''}`} title={page === '消息' && !selected ? '关闭消息' : '消息'} aria-label="消息" aria-pressed={page === '消息' && !selected} onClick={toggleMessages}><Bell size={18} /></button><button className="icon-button" title="设置" aria-label="设置" onClick={() => setModal('settings')}><Settings size={18} /></button><button className="icon-button" title="用户" aria-label="用户" onClick={() => setModal('user')}>{account?.avatarUrl ? <img className="titlebar-avatar" src={account.avatarUrl} alt="当前用户头像" referrerPolicy="no-referrer" /> : <User size={18} />}</button><span className="titlebar-divider" /><button className={`window-control pin-control ${alwaysOnTop ? 'is-pinned' : ''}`} title={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-label={alwaysOnTop ? '取消窗口置顶' : '窗口置顶'} aria-pressed={alwaysOnTop} disabled={pinPending} onClick={() => void toggleWindowPin()}>{alwaysOnTop ? <PinOff size={16} /> : <Pin size={16} />}</button><button className="window-control" title="最小化" aria-label="最小化" onClick={() => desktop ? void windowAction('minimize').catch(error => notify(errorOf(error).message)) : setMinimized(true)}><Minus size={17} /></button><button className="window-control" title={maximized ? '还原窗口' : '最大化'} aria-label={maximized ? '还原窗口' : '最大化'} onClick={async () => { try { const nextMaximized = !maximized; clearTimeout(dragResizeTimer.current); pendingWidth.current = undefined; pendingHeight.current = undefined; programmaticResizeUntil.current = performance.now() + 800; if (desktop) await windowAction('maximize'); setMaximized(nextMaximized); if (desktop && !nextMaximized && pendingScaleOnRestore.current) { pendingScaleOnRestore.current = false; void windowAction('scale', prefs.zoom, showSidebar, windowHeight, windowWidth).catch(error => notify(errorOf(error).message)); } } catch (error) { notify(errorOf(error).message); } }}><Maximize2 size={13} /></button><button className="window-control close-control" title="关闭" aria-label="关闭窗口" onClick={() => desktop ? void closeWindow() : prefs.exit === 'tray' ? setMinimized(true) : setClosed(true)}><X size={18} /></button></div>
         </header>
 
-        <div className="content-scroll" ref={contentRef}>
-          <main className={`main-layout ${showSidebar ? '' : 'sidebar-hidden'}`}>
+        <div className={`content-scroll ${page === '消息' && !selected ? 'is-messages-view' : ''}`} ref={contentRef}>
+          {page === '消息' && (
+            <div className="messages-shell" hidden={!!selected}>
+              <MessagesPage
+                account={account}
+                theme={theme}
+                onLogin={() => setModal('user')}
+                onAuthExpired={() => setAccount(null)}
+                onOpenPost={openPostFromMessage}
+                onProfile={(id, name, avatarUrl) => showPersonProfile(id, name, avatarUrl)}
+                onOpenImage={openSingleImage}
+              />
+            </div>
+          )}
+          {(page !== '消息' || !!selected) && <main className={`main-layout ${showSidebar && page !== '消息' ? '' : 'sidebar-hidden'}`}>
             <section className="feed-column">
               {selected ? <div className="post-detail">
                 {isPhotoPost && <ImageGallery images={selected.images} livePhotos={selected.livePhotos} liveLoading={detailLoading} suspended={!!image} index={galleryIndex} title={selected.title} onChange={setGalleryIndex} onOpen={source => openImage(selected, Math.min(galleryIndex, selected.images.length - 1), source)} />}
@@ -821,7 +950,7 @@ export default function App() {
                 <div className="post-body">{renderPostBody(selected)}{selected.videoUrl && <video controls preload="none" src={selected.videoUrl} />}</div>
                 {isPhotoPost && topicBadges(selected)}
                 {actions(selected)}<div className="comments-heading" ref={commentsRef}><h3>评论</h3><span>{selected.comments}</span><span className="comment-sort">热门评论</span></div>
-                {comments.map(comment => <CommentThread key={`${selected.id}:${comment.id}`} comment={comment} onReply={c => { setReplyTarget(c); focusReplyBox(); }} onProfile={c => showPersonProfile(c.userId, c.author, c.avatarUrl, c.level)} onLogin={() => setModal('user')} onImage={openCommentImage} onLike={likeComment} popping={pop?.kind === 'comment' && pop.id === comment.id} />)}
+                {comments.map(comment => <CommentThread key={`${selected.id}:${comment.id}`} comment={comment} highlightId={detailLocate.current?.commentId ?? detailLocate.current?.rootCommentId} onReply={c => { setReplyTarget(c); focusReplyBox(); }} onProfile={c => showPersonProfile(c.userId, c.author, c.avatarUrl, c.level)} onLogin={() => setModal('user')} onImage={openCommentImage} onLike={likeComment} popping={pop?.kind === 'comment' && pop.id === comment.id} />)}
                 {!detailLoading && !detailError && !comments.length && <p className="loading-state">还没有评论</p>}
                 {detailError && comments.length > 0 && <ErrorNotice error={detailError} retry={() => void requestDetail(selected.id, failedDetailPage.current)} login={() => setModal('user')} />}
                 {moreComments && !detailError && <div className="feed-end comments-end" ref={commentsEndRef} role="status">{detailLoading ? '正在加载更多评论…' : '继续下滑加载更多评论'}</div>}
@@ -831,21 +960,34 @@ export default function App() {
                   <div className="reply-toolbar"><button type="button" className="emoji-toggle" aria-label="选择表情" aria-expanded={emojiPicker} onClick={() => setEmojiPicker(!emojiPicker)}><Smile size={18} /></button><span>{account ? '评论将发送到小黑盒' : '登录后才能评论'}</span><button className="primary-button" disabled={!reply.trim() || sending || !!detailError || detailLoading} type="submit">{sending ? '发送中…' : '评论'}</button>{composerDocked && <button type="button" className="composer-collapse" aria-label="收起评论框" title="收起评论框（Esc）" onClick={collapseComposer}><ChevronDown size={16} /></button>}</div>
                   {emojiPicker && <EmojiPicker onSelect={token => { const {start,end} = replySelection.current; const from = Math.min(start,reply.length), to = Math.min(end,reply.length); const next=reply.slice(0,from)+token+reply.slice(to); if (next.length > 5000) { notify('评论最多输入 5000 个字符'); return; } setReply(next); const caret=from+token.length; replySelection.current={start:caret,end:caret}; requestAnimationFrame(()=>{ replyRef.current?.focus(); replyRef.current?.setSelectionRange(caret,caret); }); }} />}
                 </form>
-              </div> : <>
-                {page !== '首页' && <div className="feed-heading"><h2>{page}<span>{visiblePosts.length}</span></h2></div>}
+              </div> : useCloudHistory ? null : <>
+                {page !== '首页' && <div className="feed-heading"><h2>{page}<span>{visiblePosts.length}</span><em className={`sync-pill ${account ? 'is-cloud' : ''}`}>{account ? '云端同步' : '本地记录'}</em></h2>{page === '我的收藏' && account ? <button type="button" className="icon-button" title="刷新收藏" aria-label="刷新收藏" disabled={feed.loading} onClick={feed.reload}><RefreshCw size={15} className={feed.loading ? 'is-spinning' : ''} /></button> : !account && <button type="button" className="text-button sync-login-btn" onClick={() => setModal('user')}>扫码登录同步云端</button>}</div>}
                 {page === '首页' && <nav className="community-ribbon" aria-label="社区分区">{homeCommunities.map(c => <button key={c.id} className={activeCommunity === c.id ? 'active' : ''} onClick={() => { setActiveCommunity(activeCommunity === c.id ? null : c.id); }}><CommunityIcon community={c} /><span>{c.name}</span></button>)}<button className="home-community-manage" aria-label="调整首页社区" title="编辑首页分区" onClick={() => { setSettingsTab('首页社区'); setModal('settings'); }}><PencilLine size={15} /></button></nav>}
                 {activeCommunity && <div className="active-community"><span>正在浏览：<strong>{communities.find(c => c.id === activeCommunity)?.name}</strong></span><button onClick={() => setActiveCommunity(null)}><X size={13} />返回全部</button></div>}
                 {search && <div className="search-summary">“{search}” 的搜索结果 <span>{visiblePosts.length} 篇</span></div>}
                 {feed.loading && !posts.length && <><span className="sr-only" role="status">正在读取小黑盒社区…</span>{feedSkeleton && <FeedSkeleton />}</>}
                 {feed.error && !posts.length && <ErrorNotice error={feed.error} retry={feed.reload} login={() => setModal('user')} />}
                 <div className="post-list">{visiblePosts.map(post => <article className="post-card" key={post.id} data-post-id={post.id} onClick={event => { if (!(event.target as Element).closest('button, a, input, textarea, select, [role="button"]')) openPost(post); }}><button className="post-content" onClick={() => openPost(post)}><h2><RichText text={post.title} /></h2><p><RichText text={post.excerpt} /></p></button>{post.images.length > 0 && <div className={`post-images ${post.images.length === 1 ? 'single-image' : ''}`}>{post.images.slice(0, 3).map((src, index) => <button key={src} onClick={event => openImage(post, index, event.currentTarget.querySelector('img'))} aria-label={`查看 ${post.title} 的图片 ${index + 1}`}><FadeImage src={src} alt={`${post.title} 配图 ${index + 1}`} loading="lazy" referrerPolicy="no-referrer" />{hasLivePhoto(src, post.livePhotos) && <LiveBadge />}<span><Maximize2 size={14} /></span>{index === 2 && post.images.length > 3 && <span className="image-count">共{post.images.length}张</span>}</button>)}</div>}<div className="post-footer"><button className="author-line post-author" aria-label={`查看 ${post.author} 的资料`} onClick={() => void showProfile(post)}><Avatar post={post} /><div><strong><span className="author-name">{post.author}</span><Badges post={post} /></strong><small>{postTime(post)}{post.kind && <><span className="meta-dot">·</span>{post.kind}</>}</small></div></button><div className="post-footer-right">{topicBadges(post)}{actions(post)}</div></div></article>)}</div>
-                {!feed.loading && !feed.error && !feed.hasMore && !visiblePosts.length && <div className="empty-state"><Search size={30} strokeWidth={1.3} /><h3>{page === '我的收藏' ? '把喜欢的帖子留在这里' : page === '浏览记录' ? '还没有浏览记录' : '没有符合条件的帖子'}</h3><p>{page === '我的收藏' ? '点击帖子下方的收藏，下次随时回来看看。' : page === '浏览记录' ? '打开一篇帖子后，会在这里留下记录。' : '换个搜索词，或在设置中检查社区与关键词屏蔽。'}</p><button className="secondary-button" onClick={() => page === '首页' ? (setSearch(''), setActiveCommunity(null)) : goPage('首页')}>{page === '首页' ? '返回推荐' : '去首页看看'}</button></div>}
+                {!feed.loading && !feed.error && !feed.hasMore && !visiblePosts.length && <div className="empty-state"><Search size={30} strokeWidth={1.3} /><h3>{page === '我的收藏' ? '把喜欢的帖子留在这里' : page === '浏览记录' ? '还没有浏览记录' : '没有符合条件的帖子'}</h3><p>{page === '我的收藏' ? (account ? '你在小黑盒收藏的帖子会同步显示在这里。' : '点击帖子下方的收藏，下次随时回来看看；登录后可同步云端收藏。') : page === '浏览记录' ? '打开一篇帖子后，会在这里留下记录；登录后可同步云端浏览历史。' : '换个搜索词，或在设置中检查社区与关键词屏蔽。'}</p><button className="secondary-button" onClick={() => page === '首页' ? (setSearch(''), setActiveCommunity(null)) : goPage('首页')}>{page === '首页' ? '返回推荐' : '去首页看看'}</button></div>}
                 {feed.error && posts.length > 0 && <ErrorNotice error={feed.error} retry={() => void feed.loadMore()} login={() => setModal('user')} />}
-                {page === '首页' && feed.hasMore && !feed.error && <div className="feed-end" ref={feedEndRef} role="status">{feed.loading ? '正在加载更多…' : '继续下滑加载更多'}</div>}{visiblePosts.length > 0 && !feed.hasMore && <div className="feed-end"><span />暂时看到这里<span /></div>}
+                {(page === '首页' || (page === '我的收藏' && !!account)) && feed.hasMore && !feed.error && <div className="feed-end" ref={feedEndRef} role="status">{feed.loading ? '正在加载更多…' : '继续下滑加载更多'}</div>}{visiblePosts.length > 0 && !feed.hasMore && <div className="feed-end"><span />暂时看到这里<span /></div>}
               </>}
+              {useCloudHistory && (
+                <div hidden={!!selected}>
+                  <CloudHistory
+                    search={search}
+                    scrollRootRef={contentRef}
+                    paused={!!selected || !!modal || !!image || !!profile || closed || minimized}
+                    refreshToken={onlineRefresh}
+                    onOpenPost={openPostFromMessage}
+                    onLogin={() => setModal('user')}
+                    onAuthExpired={() => setAccount(null)}
+                  />
+                </div>
+              )}
             </section>
-            {showSidebar && <aside className="sidebar"><section className="community-panel"><div className="sidebar-heading"><h3>我的社区</h3><button onClick={openFilter} aria-label="管理屏蔽社区"><SlidersHorizontal size={15} /></button></div><div className="community-list">{communities.slice(0, 6).map(c => <button className={`${activeCommunity === c.id ? 'active' : ''} ${filter.mode === 'exclude' && filter.excluded.includes(c.id) ? 'community-blocked' : ''}`} key={c.id} onClick={() => { setSelected(null); setPage('首页'); setActiveCommunity(activeCommunity === c.id ? null : c.id); }}><CommunityIcon community={c} /><span>{c.name}<small>{filter.mode === 'exclude' && filter.excluded.includes(c.id) ? '已屏蔽' : c.members}</small></span><ChevronRight size={13} /></button>)}</div><button className="all-communities" onClick={openFilter}>屏蔽社区<ChevronRight size={13} /></button></section><div className="sidebar-footer"><span>第三方社区客户端</span><button onClick={() => { setSettingsTab('关于'); setModal('settings'); }}>关于</button></div></aside>}
-          </main>
+            {showSidebar && page !== '消息' && <aside className="sidebar"><section className="community-panel"><div className="sidebar-heading"><h3>我的社区</h3><button onClick={openFilter} aria-label="管理屏蔽社区"><SlidersHorizontal size={15} /></button></div><div className="community-list">{communities.slice(0, 6).map(c => <button className={`${activeCommunity === c.id ? 'active' : ''} ${filter.mode === 'exclude' && filter.excluded.includes(c.id) ? 'community-blocked' : ''}`} key={c.id} onClick={() => { setSelected(null); setPage('首页'); setActiveCommunity(activeCommunity === c.id ? null : c.id); }}><CommunityIcon community={c} /><span>{c.name}<small>{filter.mode === 'exclude' && filter.excluded.includes(c.id) ? '已屏蔽' : c.members}</small></span><ChevronRight size={13} /></button>)}</div><button className="all-communities" onClick={openFilter}>屏蔽社区<ChevronRight size={13} /></button></section><div className="sidebar-footer"><span>第三方社区客户端</span><button onClick={() => { setSettingsTab('关于'); setModal('settings'); }}>关于</button></div></aside>}
+          </main>}
         </div>
         {page === '首页' && !selected && <button className="refresh-control" aria-label="刷新推荐内容" title="刷新推荐内容" disabled={feed.loading} onClick={refreshRecommendations}><RefreshCw size={19} className={feed.loading ? 'is-spinning' : ''} /></button>}
         {selected && <div className="detail-navigation">

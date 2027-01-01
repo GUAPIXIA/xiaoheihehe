@@ -42,7 +42,7 @@ async fn main() {
             images.len(),
             cached[0]["comments"].as_u64().unwrap_or(0)
         );
-        let detail = match backend.execute(Command::Detail { id, page: 1 }).await {
+        let detail = match backend.execute(Command::Detail { id, page: 1, root_comment_id: None, comment_id: None }).await {
             Ok(detail) => {
                 let comments = detail["comments"].as_array().cloned().unwrap_or_default();
                 let mut sub_ip = (0usize, 0usize);
@@ -154,7 +154,7 @@ async fn main() {
             }
         }
         if detail.as_ref().is_some_and(|v| v["hasMore"] == true) {
-            match backend.execute(Command::Detail { id, page: 2 }).await {
+            match backend.execute(Command::Detail { id, page: 2, root_comment_id: None, comment_id: None }).await {
                 Ok(next) => println!(
                     "next_page_check={}",
                     json!({"ok":true,"comments":next["comments"].as_array().map(Vec::len).unwrap_or(0),"hasMore":next["hasMore"]})
